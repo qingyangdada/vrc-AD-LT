@@ -36,7 +36,7 @@ class UpdateCenter(private val app: VrApp) {
     private val _prompt = MutableStateFlow<UpdateInfo?>(null)
     val prompt: StateFlow<UpdateInfo?> = _prompt.asStateFlow()
 
-    private var lastSilentCheckAt = 0L
+    private var launchCheckStarted = false
 
     val currentVersionName: String
     val currentVersionCode: Long
@@ -58,20 +58,25 @@ class UpdateCenter(private val app: VrApp) {
         currentVersionCode = code
     }
 
-    /** At most one silent check per hour; only surfaces a real new version. */
-    fun checkSilently() {
-        val now = System.currentTimeMillis()
-        if (now - lastSilentCheckAt < SILENT_INTERVAL_MS) return
-        lastSilentCheckAt = now
+    /**
+     * Runs once per app process launch, even before login. A newer release is
+     * surfaced immediately; opening 设置 afterwards keeps showing the reminder.
+     */
+    fun checkOnLaunch() {
+        if (launchCheckStarted) return
+        launchCheckStarted = true
+        _state.value = State.Checking
         scope.launch {
             val result = runCatching {
                 UpdateChecker.check(currentVersionName, currentVersionCode)
-            }.getOrNull()
-            if (result is CheckResult.Newer) {
-                _state.value = State.Available(result.info)
-                if (result.info.versionName != app.settingsRepo.getIgnoredUpdateVersion()) {
+            }.getOrElse { CheckResult.Error(it.message ?: "网络错误") }
+            when (result) {
+                is CheckResult.Newer -> {
+                    _state.value = State.Available(result.info)
                     _prompt.value = result.info
                 }
+                is CheckResult.UpToDate -> _state.value = State.UpToDate(currentVersionName)
+                is CheckResult.Error -> _state.value = State.Failed(result.message)
             }
         }
     }
@@ -106,13 +111,8 @@ class UpdateCenter(private val app: VrApp) {
         runCatching { app.startActivity(intent) }
     }
 
-    /** "稍后": remember this version so the prompt stops nagging. */
+    /** "知道了": close the dialog only; the reminder stays visible in settings. */
     fun dismissPrompt() {
-        _prompt.value?.let { app.settingsRepo.setIgnoredUpdateVersion(it.versionName) }
         _prompt.value = null
-    }
-
-    companion object {
-        private const val SILENT_INTERVAL_MS = 60 * 60 * 1000L
     }
 }

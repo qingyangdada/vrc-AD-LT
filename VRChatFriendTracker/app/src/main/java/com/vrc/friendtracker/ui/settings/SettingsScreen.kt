@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -394,23 +395,62 @@ Card {
                 }
             }
 
-            Card {
+            val availableUpdate = updateState as? UpdateCenter.State.Available
+            Card(
+                colors = if (availableUpdate != null) {
+                    CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    )
+                } else {
+                    CardDefaults.cardColors()
+                },
+            ) {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text("版本更新", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(8.dp))
                     Text("当前版本：$versionName", style = MaterialTheme.typography.bodyMedium)
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        updateStatusText(updateState, versionName),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    TextButton(
-                        onClick = { app.updateCenter.checkManually() },
-                        enabled = updateState !is UpdateCenter.State.Checking,
-                    ) {
-                        Text(if (updateState is UpdateCenter.State.Checking) "正在检查…" else "检查更新")
+                    if (availableUpdate != null) {
+                        Text(
+                            "发现新版本 ${availableUpdate.info.versionName}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        if (!availableUpdate.info.notes.isNullOrBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                availableUpdate.info.notes.trim().take(320),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = {
+                                app.updateCenter.openDownload(availableUpdate.info)
+                                app.updateCenter.dismissPrompt()
+                            }) {
+                                Text("更新", fontWeight = FontWeight.Bold)
+                            }
+                            TextButton(
+                                onClick = { app.updateCenter.checkManually() },
+                                enabled = updateState !is UpdateCenter.State.Checking,
+                            ) { Text("检查更新") }
+                        }
+                    } else {
+                        Text(
+                            updateStatusText(updateState, versionName),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        TextButton(
+                            onClick = { app.updateCenter.checkManually() },
+                            enabled = updateState !is UpdateCenter.State.Checking,
+                        ) {
+                            Text(if (updateState is UpdateCenter.State.Checking) "正在检查…" else "检查更新")
+                        }
                     }
                 }
             }
@@ -492,6 +532,6 @@ private fun updateStatusText(state: UpdateCenter.State, currentVersion: String):
     is UpdateCenter.State.Idle -> "点击下方按钮检查 GitHub 上是否有新版本"
     is UpdateCenter.State.Checking -> "正在检查…"
     is UpdateCenter.State.UpToDate -> "已是最新版本（$currentVersion）"
-    is UpdateCenter.State.Available -> "发现新版本 ${state.info.versionName}，点「检查更新」可再次查看"
+    is UpdateCenter.State.Available -> "发现新版本 ${state.info.versionName}，点「更新」前往下载"
     is UpdateCenter.State.Failed -> "检查失败：${state.message}"
 }

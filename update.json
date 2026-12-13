@@ -1,7 +1,7 @@
 {
-  "versionName": "1.8.5",
-  "versionCode": 117,
-  "apkUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases/download/1.8.5/VRChatFriendTracker-1.8.5-debug.apk",
+  "versionName": "1.8.6",
+  "versionCode": 118,
+  "apkUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases/download/1.8.6/VRChatFriendTracker-1.8.6-debug.apk",
   "pageUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases",
-  "notes": "1.8.5 更新内容：\n1. 修复 2FA 登录会话：挑战 Cookie 不再被后台请求覆盖，验证码正确时不再误报“登录会话已失效”。\n2. 按 VRCX-0 / 官方 Cookie 握手方式重做会话保持：登录、2FA 验证和普通接口返回的 auth Cookie 都会持续更新并落盘；保留 twoFactorAuth 记住设备 Cookie，验证后直接请求 /auth/user 完成登录。\n3. 切换网络或接口短暂返回 401 时先自检 /auth/user，避免把仍然有效的会话误判为掉线。\n4. 新增“记住账号密码并自动登录”（登录页和设置均可开关）：账号密码与令牌均使用 Android Keystore AES-GCM 加密保存在本机；关闭开关会立即删除保存的账号密码。\n5. 会话失效时自动使用保存的凭据重登；Cookie 仍有效时不会重复登录。首次使用需手动登录一次，成功后才保存凭据。\n6. 设置 → 诊断新增“会话自检”，可手动检查当前登录是否仍有效。\n7. 版本号：1.8.5（versionCode 117）。"
+  "notes": "1.8.6 更新内容：\n1. 新增启动更新检查：每次打开应用都会自动检查 GitHub 最新版本，不再依赖登录状态。\n2. 新版本弹窗提供「更新」与「知道了」：点「更新」自动跳转浏览器下载，点「知道了」关闭弹窗。\n3. 设置 → 版本更新会持续显示新版本号、更新说明和「更新」按钮；关闭弹窗不会丢失提醒。\n4. 启动检查只在每次进程启动执行一次，避免重复请求；设置页仍可手动检查。\n5. 版本号：1.8.6（versionCode 118）。"
 }

@@ -63,6 +63,11 @@ fun AppRoot() {
     // NavHost with nothing to draw, which shows up as a blank white window.
     val goBack: () -> Unit = { navController.navigateUp() }
 
+    // Check once per process start, regardless of whether the user is logged in.
+    LaunchedEffect(Unit) {
+        app.updateCenter.checkOnLaunch()
+    }
+
     // Any session loss (logout / token expiry) returns to the login screen.
     LaunchedEffect(sessionActive) {
         if (!sessionActive) {
@@ -74,8 +79,6 @@ fun AppRoot() {
             // (avoids starting a foreground service from Application.onCreate,
             // which Android can reject while the process is still cold).
             app.ensureMonitorRunning()
-            // Silent GitHub update check (at most once per hour).
-            app.updateCenter.checkSilently()
         }
     }
 
@@ -165,16 +168,22 @@ private fun UpdateNoticeDialog() {
                             .verticalScroll(rememberScrollState()),
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "也可以在「设置 → 版本更新」中再次查看",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         },
         confirmButton = {
             TextButton(onClick = {
                 app.updateCenter.openDownload(update)
                 app.updateCenter.dismissPrompt()
-            }) { Text("前往下载") }
+            }) { Text("更新") }
         },
         dismissButton = {
-            TextButton(onClick = { app.updateCenter.dismissPrompt() }) { Text("稍后") }
+            TextButton(onClick = { app.updateCenter.dismissPrompt() }) { Text("知道了") }
         },
     )
 }
