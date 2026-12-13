@@ -73,7 +73,9 @@ class UpdateCenter(private val app: VrApp) {
             when (result) {
                 is CheckResult.Newer -> {
                     _state.value = State.Available(result.info)
-                    _prompt.value = result.info
+                    if (result.info.versionName != app.settingsRepo.getIgnoredUpdateVersion()) {
+                        _prompt.value = result.info
+                    }
                 }
                 is CheckResult.UpToDate -> _state.value = State.UpToDate(currentVersionName)
                 is CheckResult.Error -> _state.value = State.Failed(result.message)
@@ -111,8 +113,12 @@ class UpdateCenter(private val app: VrApp) {
         runCatching { app.startActivity(intent) }
     }
 
-    /** "知道了": close the dialog only; the reminder stays visible in settings. */
+    /**
+     * "知道了": suppress the automatic prompt for this version only. The
+     * settings update card remains available for a manual update.
+     */
     fun dismissPrompt() {
+        _prompt.value?.let { app.settingsRepo.setIgnoredUpdateVersion(it.versionName) }
         _prompt.value = null
     }
 }
