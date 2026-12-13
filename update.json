@@ -1,7 +1,7 @@
 {
-  "versionName": "1.8.4",
-  "versionCode": 111,
-  "apkUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases/download/1.8.4/VRChatFriendTracker-1.8.4-debug.apk",
+  "versionName": "1.8.5",
+  "versionCode": 117,
+  "apkUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases/download/1.8.5/VRChatFriendTracker-1.8.5-debug.apk",
   "pageUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases",
-  "notes": "1.8.4 更新内容：\n1. 移除「精神网络」功能：侧边栏入口、页面代码、数据模型与相关设置项全部删除。\n2. 好友卡片新增所在房间的地图封面：贴图铺满卡片右侧、左边缘斜切并从右往左淡出；可在「设置 → 外观 → 好友卡片显示房间封面」里开关，关闭后不再请求封面，滑动更省资源。\n3. 好友详情页「当前房间」可点击进入地图详情（与收藏共用同一套详情页），长按地图名即复制名称；详情页标题长按/点击也能复制地图名。\n4. 地图详情弹窗抽成公共组件 ui/WorldDetailSheet.kt，收藏与好友详情行为一致。\n5. 好友列表去掉名字后面的等级文字标签，信任等级仅通过名字颜色区分（白/绿/黄/紫），长名字更不容易被截断。\n6. 版本号：1.8.4（versionCode 111）。"
+  "notes": "1.8.5 更新内容：\n1. 修复 2FA 登录会话：挑战 Cookie 不再被后台请求覆盖，验证码正确时不再误报“登录会话已失效”。\n2. 按 VRCX-0 / 官方 Cookie 握手方式重做会话保持：登录、2FA 验证和普通接口返回的 auth Cookie 都会持续更新并落盘；保留 twoFactorAuth 记住设备 Cookie，验证后直接请求 /auth/user 完成登录。\n3. 切换网络或接口短暂返回 401 时先自检 /auth/user，避免把仍然有效的会话误判为掉线。\n4. 新增“记住账号密码并自动登录”（登录页和设置均可开关）：账号密码与令牌均使用 Android Keystore AES-GCM 加密保存在本机；关闭开关会立即删除保存的账号密码。\n5. 会话失效时自动使用保存的凭据重登；Cookie 仍有效时不会重复登录。首次使用需手动登录一次，成功后才保存凭据。\n6. 设置 → 诊断新增“会话自检”，可手动检查当前登录是否仍有效。\n7. 版本号：1.8.5（versionCode 117）。"
 }

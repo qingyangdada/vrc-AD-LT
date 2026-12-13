@@ -11,6 +11,10 @@ import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.util.concurrent.TimeUnit
 
 object Network {
+    /** Serialises cookie writes: several requests finish concurrently and a
+     *  stale response must never overwrite a newer session cookie. */
+    private val cookieLock = Any()
+
     const val BASE_URL = "https://api.vrchat.cloud/api/1/"
     const val USER_AGENT = "VRCFriendTracker/1.4.4 (personal friend tracker)"
 
@@ -39,8 +43,11 @@ object Network {
                         }
                         val cookies = buildList {
                             if (authCookie != null) add("auth=$authCookie")
+                            // VRCX keeps the whole cookie jar, not just "auth".
+                            // twoFactorAuth is the remember-this-device cookie
+                            // and belongs on normal API requests too.
                             val twoFactor = tokenStore.twoFactorToken
-                            if (twoFactor != null && (isLoginAttempt || isVerify2fa)) add("twoFactorAuth=$twoFactor")
+                            if (twoFactor != null) add("twoFactorAuth=$twoFactor")
                         }
                         if (cookies.isNotEmpty()) header("Cookie", cookies.joinToString("; "))
                     }
@@ -61,12 +68,26 @@ object Network {
 
     /**
      * Persists auth / twoFactorAuth cookies received via Set-Cookie headers.
-     * Cookies are captured from every response on purpose: the 2FA-challenge
-     * response carries the "pending" auth cookie needed to verify the code.
+     *
+     * VRChat refreshes the "auth" cookie on ordinary authenticated responses
+     * too (sliding session), not just at login. Keeping only the cookie from
+     * the login response left the app sending a stale value, which is what
+     * produced the "session rejected right after login" / "switching networks
+     * logs me out" 401s. Like VRCX, every response now updates the stored
+     * session cookie; only the 2FA challenge response is parked in the
+     * pending slot.
      */
     private fun captureCookies(response: Response, tokenStore: TokenStore, request: Request) {
         try {
             val isLoginAttempt = request.header("Authorization") != null
+            val isVerify2fa = request.url.encodedPath.contains("twofactorauth/")
+            // A 2FA challenge (login 401 / 200 with requiresTwoFactorAuth) and the
+            // verify call that finishes it both belong to the pending stage: the
+            // challenge cookie must stay in pending until AuthRepository promotes
+            // it and confirms the session with GET /auth/user.
+            val isChallenge =
+                (isLoginAttempt && (response.code == 401 || loginNeedsTwoFactor(response))) ||
+                (isVerify2fa && tokenStore.pendingAuthToken != null)
             for (cookie in response.headers("Set-Cookie")) {
                 val nameValue = cookie.substringBefore(';').trim()
                 val split = nameValue.split('=', limit = 2)
@@ -74,27 +95,48 @@ object Network {
                 val name = split[0]
                 val value = split[1]
                 if (value.isBlank()) continue
-                when (name) {
-                    "auth" -> {
-                        if (isLoginAttempt && response.isSuccessful) {
-                            // Real session established; drop pending/2FA state.
-                            tokenStore.authToken = value
-                            tokenStore.pendingAuthToken = null
-                            tokenStore.twoFactorToken = null
-                        } else {
-                            // 2FA challenge (401/200) or verify stage -> pending cookie.
-                            tokenStore.pendingAuthToken = value
+                synchronized(cookieLock) {
+                    when (name) {
+                        "auth" -> {
+                            if (isChallenge) {
+                                tokenStore.pendingAuthToken = value
+                            } else {
+                                tokenStore.authToken = value
+                                // Only a completed login may clear the challenge slot.
+                                // Ordinary background responses (sync, monitor) also
+                                // rotate "auth" and used to wipe the pending 2FA cookie,
+                                // which made the code verification fail with
+                                // "Missing Credentials".
+                                if (isLoginAttempt) tokenStore.pendingAuthToken = null
+                                // Keep twoFactorAuth: it is VRChat's remember-this-device
+                                // cookie, so a later manual login skips the 2FA prompt.
+                            }
+                            ApiDiagnostics.log("Set-Cookie auth=…${value.takeLast(8)}")
                         }
-                        ApiDiagnostics.log("Set-Cookie auth=…${value.takeLast(8)}")
-                    }
-                    "twoFactorAuth" -> {
-                        tokenStore.twoFactorToken = value
-                        ApiDiagnostics.log("Set-Cookie twoFactorAuth=…${value.takeLast(8)}")
+                        "twoFactorAuth" -> {
+                            tokenStore.twoFactorToken = value
+                            ApiDiagnostics.log("Set-Cookie twoFactorAuth=…${value.takeLast(8)}")
+                        }
                     }
                 }
             }
         } catch (_: Exception) {
             // Never let cookie handling break the request flow.
+        }
+    }
+
+    /** True when a 200 login response is really a 2FA challenge. */
+    private fun loginNeedsTwoFactor(response: Response): Boolean {
+        return try {
+            if (!response.isSuccessful) return false
+            val body = response.peekBody(32 * 1024).string()
+            val marker = "\"requiresTwoFactorAuth\""
+            val idx = body.indexOf(marker)
+            if (idx < 0) return false
+            val rest = body.substring(idx + marker.length).trimStart().removePrefix(":").trimStart()
+            rest.startsWith("[") && !rest.startsWith("[]")
+        } catch (_: Exception) {
+            false
         }
     }
 

@@ -33,10 +33,15 @@ class AuthRepository(
 
     suspend fun login(username: String, password: String): LoginResult {
         val basic = buildBasicAuth(username, password)
-        // Fresh attempt: drop any stale/pending session state.
-        tokenStore.authToken = null
+        // Fresh attempt: drop the half-finished 2FA state and the previous
+        // session. Keeping a stale "auth" cookie here can make a challenge
+        // response look like a completed session and is not sent by the login
+        // request anyway. Keep twoFactorAuth: it is VRChat's remember-this-device
+        // cookie and lets a later login skip 2FA without storing the base32 secret.
         tokenStore.pendingAuthToken = null
-        tokenStore.twoFactorToken = null
+        tokenStore.authToken = null
+        pendingBasicAuth = null
+        pendingMethod = null
         tokenStore.username = username
         settingsRepo.logDiagnostic("LOGIN", "尝试登录账号 $username")
         return try {
@@ -44,11 +49,13 @@ class AuthRepository(
             // 2FA accounts get HTTP 200 with requiresTwoFactorAuth in the body.
             val methods = user.requiresTwoFactorAuth.orEmpty().filter { it in SUPPORTED_METHODS }
             if (methods.isNotEmpty()) {
-                // The interceptor treats a 2xx login as a real session, so the challenge
-                // cookie landed in authToken - move it to the pending slot used by verify.
-                val pending = tokenStore.authToken
+                // Network parks the challenge Set-Cookie in the pending slot.
+                // Do not replace it with the normal-session slot: doing that
+                // erased the 2FA cookie and made verify return Missing Credentials.
+                if (tokenStore.pendingAuthToken == null) {
+                    tokenStore.pendingAuthToken = tokenStore.authToken
+                }
                 tokenStore.authToken = null
-                tokenStore.pendingAuthToken = pending
                 pendingBasicAuth = basic
                 pendingMethod = methods.first()
                 settingsRepo.logDiagnostic("LOGIN", "需要两步验证(200 响应): $methods")
@@ -82,11 +89,39 @@ class AuthRepository(
         }
     }
 
-    /** Verifies a 2FA code, then finishes login by authenticating again with credentials. */
+    /** Verifies a 2FA code, then finishes the cookie handshake with GET /auth/user. */
     suspend fun verifyTwoFactor(code: String, method: String? = null): LoginResult {
         val basic = pendingBasicAuth ?: return LoginResult.Failed("登录状态已失效，请重新输入账号密码")
         val effectiveMethod = method?.takeIf { it in SUPPORTED_METHODS } ?: pendingMethod ?: "totp"
         pendingMethod = effectiveMethod
+        // The 2FA challenge cookie lives in the pending slot. If it was lost
+        // (app killed, another response overwrote it, stale install), fetch a
+        // fresh challenge with the same credentials before verifying the code.
+        if (tokenStore.pendingAuthToken == null) {
+            settingsRepo.logDiagnostic("LOGIN", "2FA 挑战 cookie 丢失，重新发起登录以获取…")
+            try {
+                val challenge = api.login(basic)
+                val methods = challenge.requiresTwoFactorAuth.orEmpty().filter { it in SUPPORTED_METHODS }
+                if (methods.isEmpty()) {
+                    // No 2FA needed any more: the login already established a session.
+                    if (challenge.id.isBlank()) {
+                        settingsRepo.logDiagnostic("LOGIN", "重新登录未返回有效账号信息")
+                        return LoginResult.Failed("登录状态异常，请重新输入账号密码")
+                    }
+                    pendingBasicAuth = null
+                    pendingMethod = null
+                    settingsRepo.setOwnDisplayName(challenge.displayName)
+                    settingsRepo.logDiagnostic("LOGIN", "重新登录直接成功（无需 2FA）")
+                    return LoginResult.Success(challenge)
+                }
+                settingsRepo.logDiagnostic("LOGIN", "重新拿到 2FA 挑战: $methods")
+            } catch (e: Exception) {
+                settingsRepo.logDiagnostic("LOGIN", "重新发起登录失败: ${e.message ?: e.javaClass.simpleName}")
+            }
+            if (tokenStore.pendingAuthToken == null) {
+                return LoginResult.Failed("两步验证会话已过期，请重新点击登录再获取验证码")
+            }
+        }
         return try {
             val body = TwoFactorAuthCode(code.trim())
             when (effectiveMethod) {
@@ -94,12 +129,12 @@ class AuthRepository(
                 "emailOtp" -> api.verifyEmailOtp(body)
                 else -> api.verifyTotp(body)
             }
-            settingsRepo.logDiagnostic("LOGIN", "2FA($effectiveMethod) 验证通过, 重新登录…")
-            // 2FA verified: the twoFactorAuth cookie was captured by the interceptor.
-            // Finish the login sequence with credentials + twoFactorAuth cookie.
+            settingsRepo.logDiagnostic("LOGIN", "2FA($effectiveMethod) 验证通过, 获取账号信息…")
+            // Match VRCX: after verify, GET /auth/user with the handshake
+            // cookies. A second Basic-auth login is not part of the official flow.
             pendingBasicAuth = null
             pendingMethod = null
-            finishLogin(basic)
+            finishLogin()
         } catch (e: HttpException) {
             val errBody = e.response()?.errorBody()?.string()
             settingsRepo.logDiagnostic("LOGIN", "2FA($effectiveMethod) 验证 HTTP ${e.code()} body=${errBody?.take(160)}")
@@ -129,34 +164,41 @@ class AuthRepository(
         // newest event before prefs are wiped: otherwise the next login would
         // re-deliver every recent event as a brand new notification.
         val maxEventId = runCatching { historyDao.maxId() }.getOrDefault(0L)
+        val autoLoginWasEnabled = settingsRepo.autoLoginEnabled.value
         tokenStore.clear()
         settingsRepo.clear()
+        // Logging out always deletes the saved password. Keep the user's
+        // auto-login preference itself so a deliberate "off" stays off.
+        settingsRepo.setAutoLoginEnabled(autoLoginWasEnabled)
         settingsRepo.setNotifyCursor(maxEventId)
         pendingBasicAuth = null
         pendingMethod = null
     }
 
-    private suspend fun finishLogin(basic: String): LoginResult {
-        return try {
-            val user = api.login(basic)
-            // VRChat only issues the auth cookie once during the handshake; the
-            // challenge cookie from the first login becomes the real session cookie
-            // after 2FA. If the server did not re-issue one, promote the pending one.
-            if (tokenStore.authToken == null) {
-                val pending = tokenStore.pendingAuthToken
-                if (pending != null) {
-                    tokenStore.authToken = pending
-                    settingsRepo.logDiagnostic("LOGIN", "沿用 2FA 挑战 cookie 作为会话令牌")
-                }
-            }
+    private suspend fun finishLogin(): LoginResult {
+        // The cookie confirmed by the 2FA verify response is the real session
+        // cookie. Promote it before GET /auth/user, which sends cookies only.
+        val pending = tokenStore.pendingAuthToken
+        if (pending != null) {
+            tokenStore.authToken = pending
             tokenStore.pendingAuthToken = null
-            tokenStore.twoFactorToken = null
+            settingsRepo.logDiagnostic("LOGIN", "沿用 2FA 会话 cookie")
+        }
+        return try {
+            val user = api.getCurrentUser()
+            val remainingMethods = user.requiresTwoFactorAuth.orEmpty()
+                .filter { it in SUPPORTED_METHODS }
+            if (user.id.isBlank() || remainingMethods.isNotEmpty()) {
+                settingsRepo.logDiagnostic("LOGIN", "2FA 后未取得有效账号信息 (id=${user.id})")
+                return LoginResult.Failed("两步验证已完成，但会话没有建立，请重新登录")
+            }
+            // twoFactorToken is kept as the remember-this-device cookie.
             settingsRepo.setOwnDisplayName(user.displayName)
             settingsRepo.logDiagnostic("LOGIN", "2FA 后登录成功, displayName=${user.displayName}")
             LoginResult.Success(user)
         } catch (e: HttpException) {
-            settingsRepo.logDiagnostic("LOGIN", "2FA 后登录 HTTP ${e.code()}")
-            if (e.code() == 401) LoginResult.Failed("登录失败，请重试")
+            settingsRepo.logDiagnostic("LOGIN", "2FA 后获取账号信息 HTTP ${e.code()}")
+            if (e.code() == 401) LoginResult.Failed("两步验证已完成，但登录会话未建立，请重新登录")
             else LoginResult.Failed("登录失败 (HTTP ${e.code()})")
         } catch (e: Exception) {
             LoginResult.Failed("网络错误：${e.message ?: "未知"}")

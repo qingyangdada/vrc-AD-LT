@@ -11,8 +11,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Stores the VRChat session cookies encrypted with an AES-GCM key kept in the
- * Android Keystore. Plaintext cookies never touch disk.
+ * Stores VRChat session cookies and optional auto-login credentials encrypted
+ * with an AES-GCM key kept in the Android Keystore. Plaintext never touches disk.
  */
 class TokenStore(context: Context) {
 
@@ -39,6 +39,28 @@ class TokenStore(context: Context) {
             else prefs.edit().putString(KEY_USERNAME, value).apply()
         }
 
+    /** Only populated when the user opts into automatic login. */
+    var savedUsername: String?
+        get() = readDecrypted(KEY_SAVED_USERNAME)
+        set(value) = writeEncrypted(KEY_SAVED_USERNAME, value)
+
+    var savedPassword: String?
+        get() = readDecrypted(KEY_SAVED_PASSWORD)
+        set(value) = writeEncrypted(KEY_SAVED_PASSWORD, value)
+
+    fun saveCredentials(username: String, password: String) {
+        savedUsername = username
+        savedPassword = password
+    }
+
+    fun clearSavedCredentials() {
+        savedUsername = null
+        savedPassword = null
+    }
+
+    val hasSavedCredentials: Boolean
+        get() = !savedUsername.isNullOrBlank() && !savedPassword.isNullOrBlank()
+
     fun clear() {
         prefs.edit().clear().apply()
     }
@@ -59,7 +81,10 @@ class TokenStore(context: Context) {
         } else {
             editor.putString(key, encrypt(value))
         }
-        editor.apply()
+        // commit(), not apply(): a rotated session cookie must hit disk before
+        // the process can die (network switch / task swipe) or the next start
+        // would send the previous, already invalidated value.
+        editor.commit()
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -105,6 +130,8 @@ class TokenStore(context: Context) {
         private const val KEY_AUTH_TOKEN = "auth_token_enc"
         private const val KEY_TWO_FACTOR = "two_factor_token_enc"
         private const val KEY_PENDING_AUTH = "pending_auth_token_enc"
+        private const val KEY_SAVED_USERNAME = "saved_username_enc"
+        private const val KEY_SAVED_PASSWORD = "saved_password_enc"
         private const val KEY_USERNAME = "username"
     }
 }

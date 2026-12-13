@@ -13,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +42,9 @@ fun LoginScreen(onLoggedIn: () -> Unit) {
 
     LaunchedEffect(sessionActive) {
         if (sessionActive) onLoggedIn()
+    }
+    LaunchedEffect(Unit) {
+        vm.autoLoginIfAvailable()
     }
 
     Column(
@@ -77,6 +81,21 @@ fun LoginScreen(onLoggedIn: () -> Unit) {
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             modifier = Modifier.fillMaxWidth(),
         )
+        Spacer(Modifier.height(4.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Checkbox(
+                checked = state.rememberLogin,
+                onCheckedChange = vm::onRememberLoginChange,
+                enabled = !state.loading,
+            )
+            Text(
+                "记住账号密码，自动登录",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
 
         if (state.twoFactorRequired) {
             Spacer(Modifier.height(12.dp))
@@ -133,7 +152,7 @@ fun LoginScreen(onLoggedIn: () -> Unit) {
 
         Spacer(Modifier.height(24.dp))
         Text(
-            "登录信息仅用于获取 VRChat 官方非公开接口数据，令牌加密保存在本机。\n使用第三方 API 存在账号风险，请自用并知悉。",
+            "登录信息仅用于获取 VRChat 官方非公开接口数据。\n开启自动登录后，账号密码使用 Android 系统密钥加密保存在本机，关闭会立即删除。\n使用第三方 API 存在账号风险，请自用并知悉。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

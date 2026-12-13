@@ -44,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +59,7 @@ import com.vrc.friendtracker.ui.AppViewModelFactory
 import com.vrc.friendtracker.ui.appFrom
 import com.vrc.friendtracker.update.UpdateCenter
 import com.vrc.friendtracker.util.TimeUtil
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -68,6 +70,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     val displayName by vm.displayName.collectAsState()
     val darkMode by vm.darkMode.collectAsState()
     val friendCoverEnabled by vm.friendCoverEnabled.collectAsState()
+    val autoLoginEnabled by vm.autoLoginEnabled.collectAsState()
     val monitorEnabled by vm.monitorEnabled.collectAsState()
     val monitorRunning by app.monitorRunning.collectAsState()
     val watchedFriendCount by vm.watchedFriendCount.collectAsState()
@@ -154,6 +157,48 @@ fun SettingsScreen(onBack: () -> Unit) {
                     Spacer(Modifier.height(8.dp))
                     Text("显示名：${displayName ?: "—"}", style = MaterialTheme.typography.bodyMedium)
                     Text("登录账号：${vm.username ?: "—"}", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            "记住账号密码并自动登录",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = autoLoginEnabled,
+                            onCheckedChange = { enabled ->
+                                vm.setAutoLoginEnabled(enabled)
+                                Toast.makeText(
+                                    context,
+                                    if (enabled) {
+                                        if (vm.hasSavedCredentials()) "自动登录已开启"
+                                        else "自动登录已开启，将在下次登录成功后加密保存账号密码"
+                                    } else {
+                                        "自动登录已关闭，保存的账号密码已删除"
+                                    },
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            },
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "开启后使用 Android 系统密钥加密保存在本机；Cookie 会话失效或切换网络时自动重登。" +
+                            "关闭会立即删除保存的账号密码。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (autoLoginEnabled && !vm.hasSavedCredentials()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "当前尚未保存凭据，请退出后重新登录一次。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
 
@@ -336,6 +381,13 @@ Card {
                         )
                     }
                     Spacer(Modifier.height(4.dp))
+                    val sessionScope = rememberCoroutineScope()
+                    TextButton(onClick = {
+                        sessionScope.launch {
+                            val result = vm.checkSession()
+                            Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+                        }
+                    }) { Text("会话自检（检查当前登录是否仍有效）") }
                     TextButton(onClick = { vm.clearFailedImageHosts() }) {
                         Text("清除头像失败记录（重新尝试被跳过的域名）")
                     }

@@ -21,16 +21,30 @@ class LoginViewModel(private val app: VrApp) : ViewModel() {
         val twoFactorRequired: Boolean = false,
         val twoFactorMethods: List<String> = emptyList(),
         val selectedMethod: String? = null,
+        val rememberLogin: Boolean = true,
         val error: String? = null,
     )
 
-    private val _uiState = MutableStateFlow(UiState())
+    private val _uiState = MutableStateFlow(
+        UiState(rememberLogin = app.settingsRepo.autoLoginEnabled.value)
+    )
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
+    private var autoLoginAttempted = false
 
     fun onUsernameChange(value: String) = _uiState.update { it.copy(username = value, error = null) }
     fun onPasswordChange(value: String) = _uiState.update { it.copy(password = value, error = null) }
     fun onCodeChange(value: String) = _uiState.update { it.copy(code = value, error = null) }
     fun onMethodChange(method: String) = _uiState.update { it.copy(selectedMethod = method, error = null) }
+
+    fun onRememberLoginChange(enabled: Boolean) {
+        _uiState.update { it.copy(rememberLogin = enabled, error = null) }
+        app.settingsRepo.setAutoLoginEnabled(enabled)
+        if (!enabled) {
+            app.tokenStore.clearSavedCredentials()
+            app.settingsRepo.logDiagnostic("AUTH", "已关闭自动登录并删除保存的账号密码")
+        }
+    }
 
     fun login() {
         val s = _uiState.value
@@ -40,18 +54,64 @@ class LoginViewModel(private val app: VrApp) : ViewModel() {
         }
         viewModelScope.launch {
             _uiState.update { it.copy(loading = true, error = null) }
-            when (val result = app.authRepository.login(s.username.trim(), s.password)) {
-                is LoginResult.Success -> verifySessionAndProceed()
-                is LoginResult.NeedsTwoFactor -> _uiState.update {
+            handleLoginResult(
+                app.authRepository.login(s.username.trim(), s.password),
+                isAutoLogin = false,
+            )
+        }
+    }
+
+    /** One attempt when the login screen opens; valid cookies still take priority. */
+    fun autoLoginIfAvailable() {
+        if (autoLoginAttempted) return
+        autoLoginAttempted = true
+        if (!app.settingsRepo.autoLoginEnabled.value) return
+        val username = app.tokenStore.savedUsername?.trim().orEmpty()
+        val password = app.tokenStore.savedPassword.orEmpty()
+        if (username.isBlank() || password.isBlank()) return
+
+        app.settingsRepo.logDiagnostic("AUTH", "检测到已保存账号，尝试自动登录")
+        _uiState.update {
+            it.copy(
+                username = username,
+                password = password,
+                rememberLogin = true,
+                loading = true,
+                error = null,
+            )
+        }
+        viewModelScope.launch {
+            handleLoginResult(
+                app.authRepository.login(username, password),
+                isAutoLogin = true,
+            )
+        }
+    }
+
+    private suspend fun handleLoginResult(result: LoginResult, isAutoLogin: Boolean) {
+        when (result) {
+            is LoginResult.Success -> verifySessionAndProceed()
+            is LoginResult.NeedsTwoFactor -> _uiState.update {
+                it.copy(
+                    loading = false,
+                    twoFactorRequired = true,
+                    twoFactorMethods = result.methods,
+                    selectedMethod = defaultMethod(result.methods),
+                    error = null,
+                )
+            }
+            is LoginResult.Failed -> {
+                if (isAutoLogin && result.message.contains("用户名或密码错误")) {
+                    app.tokenStore.clearSavedCredentials()
+                    app.settingsRepo.logDiagnostic("AUTH", "自动登录凭据失效，已删除保存的账号密码")
+                }
+                _uiState.update {
                     it.copy(
                         loading = false,
-                        twoFactorRequired = true,
-                        twoFactorMethods = result.methods,
-                        selectedMethod = defaultMethod(result.methods),
-                        error = null,
+                        password = if (isAutoLogin && result.message.contains("用户名或密码错误")) "" else it.password,
+                        error = result.message,
                     )
                 }
-                is LoginResult.Failed -> _uiState.update { it.copy(loading = false, error = result.message) }
             }
         }
     }
@@ -101,10 +161,19 @@ class LoginViewModel(private val app: VrApp) : ViewModel() {
                 }
             }
             else -> {
+                saveCredentialsIfEnabled()
                 app.onLoginSuccess()
                 _uiState.update { it.copy(loading = false, error = null) }
             }
         }
+    }
+
+    private fun saveCredentialsIfEnabled() {
+        val s = _uiState.value
+        if (!s.rememberLogin || s.username.isBlank() || s.password.isBlank()) return
+        app.tokenStore.saveCredentials(s.username.trim(), s.password)
+        app.settingsRepo.setAutoLoginEnabled(true)
+        app.settingsRepo.logDiagnostic("AUTH", "账号密码已加密保存，用于自动登录")
     }
 
     /** Official order (matches VRChat client / VRCX): email OTP first, then TOTP, then recovery. */

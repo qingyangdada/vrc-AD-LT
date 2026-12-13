@@ -45,6 +45,10 @@ class SettingsRepo(context: Context) {
     private val _monitorEnabled = MutableStateFlow(prefs.getBoolean(KEY_MONITOR_ENABLED, false))
     val monitorEnabled: StateFlow<Boolean> = _monitorEnabled.asStateFlow()
 
+    /** Remember credentials with Android Keystore encryption and re-login automatically. */
+    private val _autoLoginEnabled = MutableStateFlow(prefs.getBoolean(KEY_AUTO_LOGIN, true))
+    val autoLoginEnabled: StateFlow<Boolean> = _autoLoginEnabled.asStateFlow()
+
 
     /** Highest history-event id already turned into notifications. */
     fun getNotifyCursor(): Long = prefs.getLong(KEY_NOTIFY_CURSOR, 0L)
@@ -73,6 +77,11 @@ class SettingsRepo(context: Context) {
     fun setMonitorEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_MONITOR_ENABLED, enabled).apply()
         _monitorEnabled.value = enabled
+    }
+
+    fun setAutoLoginEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_LOGIN, enabled).apply()
+        _autoLoginEnabled.value = enabled
     }
     fun setLastSyncAt(value: Long) {
         prefs.edit().putLong(KEY_LAST_SYNC_AT, value).apply()
@@ -126,6 +135,7 @@ class SettingsRepo(context: Context) {
         _darkMode.value = false
         _friendCoverEnabled.value = true
         _monitorEnabled.value = false
+        _autoLoginEnabled.value = true
         _lastSyncAt.value = 0L
         _lastSyncError.value = null
         _ownDisplayName.value = null
@@ -138,6 +148,7 @@ class SettingsRepo(context: Context) {
         const val KEY_DARK_MODE = "dark_mode"
         const val KEY_FRIEND_COVER = "friend_cover_enabled"
         const val KEY_MONITOR_ENABLED = "monitor_enabled"
+        const val KEY_AUTO_LOGIN = "auto_login_enabled"
         const val KEY_LAST_SYNC_AT = "last_sync_at"
         const val KEY_LAST_SYNC_ERROR = "last_sync_error"
         const val KEY_OWN_DISPLAY_NAME = "own_display_name"

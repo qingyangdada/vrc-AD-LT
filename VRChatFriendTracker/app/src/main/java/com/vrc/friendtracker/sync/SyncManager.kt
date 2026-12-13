@@ -121,8 +121,18 @@ class SyncManager(
                 settingsRepo.logDiagnostic("SYNC", "HTTP ${e.code()} on $url")
                 when (e.code()) {
                     401 -> {
-                        settingsRepo.logDiagnostic("SYNC", "会话被接口拒绝 -> 需要重新登录")
-                        SyncOutcome.AuthExpired
+                        // One endpoint answering 401 does not always mean the
+                        // session is gone (cookie rotation, transient auth
+                        // hiccup). Probe /auth/user with the stored cookie
+                        // before sending the user back to the login screen.
+                        if (sessionProbeAlive()) {
+                            settingsRepo.logDiagnostic("SYNC", "401 但 /auth/user 仍有效，保留会话并重试")
+                            settingsRepo.setLastSyncError("本次请求失败，会话仍有效，稍后自动重试")
+                            SyncOutcome.Failed("请求失败，稍后重试")
+                        } else {
+                            settingsRepo.logDiagnostic("SYNC", "会话被接口拒绝 -> 需要重新登录")
+                            SyncOutcome.AuthExpired
+                        }
                     }
                     429 -> {
                         settingsRepo.setLastSyncError("接口限流：请求过于频繁，已自动暂停同步")
@@ -139,6 +149,20 @@ class SyncManager(
                 SyncOutcome.Failed("网络错误：${e.message ?: "未知"}")
             }
         }
+
+    /**
+     * Cheap session liveness check used before treating a 401 as a real
+     * logout. Network errors count as "alive" so a flaky connection never
+     * throws the user back to the login screen.
+     */
+    private suspend fun sessionProbeAlive(): Boolean = try {
+        api.getCurrentUser()
+        true
+    } catch (e: HttpException) {
+        e.code() != 401
+    } catch (_: Exception) {
+        true
+    }
 
     /** Refreshes a single friend's full profile (used from the detail screen). */
     suspend fun refreshFriend(friendId: String) {

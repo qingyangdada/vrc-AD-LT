@@ -16,6 +16,7 @@ class SettingsViewModel(private val app: VrApp) : ViewModel() {
     val darkMode: StateFlow<Boolean> = app.settingsRepo.darkMode
     val friendCoverEnabled: StateFlow<Boolean> = app.settingsRepo.friendCoverEnabled
     val monitorEnabled: StateFlow<Boolean> = app.settingsRepo.monitorEnabled
+    val autoLoginEnabled: StateFlow<Boolean> = app.settingsRepo.autoLoginEnabled
     val lastSyncAt: StateFlow<Long> = app.settingsRepo.lastSyncAt
     val diagnostics: StateFlow<List<String>> = app.settingsRepo.diagnostics
 
@@ -37,6 +38,16 @@ class SettingsViewModel(private val app: VrApp) : ViewModel() {
 
     fun setFriendCoverEnabled(enabled: Boolean) = app.settingsRepo.setFriendCoverEnabled(enabled)
 
+    fun hasSavedCredentials(): Boolean = app.tokenStore.hasSavedCredentials
+
+    fun setAutoLoginEnabled(enabled: Boolean) {
+        app.settingsRepo.setAutoLoginEnabled(enabled)
+        if (!enabled) {
+            app.tokenStore.clearSavedCredentials()
+            app.settingsRepo.logDiagnostic("AUTH", "设置中关闭自动登录，已删除保存的账号密码")
+        }
+    }
+
     /** Master switch for the real-time monitor foreground service. */
     fun setMonitorEnabled(enabled: Boolean): Boolean {
         app.settingsRepo.setMonitorEnabled(enabled)
@@ -47,6 +58,26 @@ class SettingsViewModel(private val app: VrApp) : ViewModel() {
         refreshWatchedCount()
         return started
     }
+    /**
+     * Probes /auth/user with the stored cookie. Used from 设置 → 诊断 to check,
+     * after switching Wi-Fi/mobile data, whether the session survived without
+     * waiting for the 5s sync loop to hit a 401.
+     */
+    suspend fun checkSession(): String {
+        return try {
+            val user = app.api.getCurrentUser()
+            app.settingsRepo.logDiagnostic("AUTH", "会话自检: 有效 (${user.displayName})")
+            "会话有效：${user.displayName}"
+        } catch (e: retrofit2.HttpException) {
+            app.settingsRepo.logDiagnostic("AUTH", "会话自检: HTTP ${e.code()}")
+            if (e.code() == 401) "会话已失效（HTTP 401），需要重新登录"
+            else "接口异常（HTTP ${e.code()}）"
+        } catch (e: Exception) {
+            app.settingsRepo.logDiagnostic("AUTH", "会话自检失败: ${e.message ?: e.javaClass.simpleName}")
+            "网络错误：${e.message ?: "未知"}"
+        }
+    }
+
     fun clearDiagnostics() = app.settingsRepo.clearDiagnostics()
 
     fun clearFailedImageHosts() = app.settingsRepo.clearFailedImageHosts()
