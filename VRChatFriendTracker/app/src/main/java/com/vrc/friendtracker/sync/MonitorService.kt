@@ -247,7 +247,7 @@ class MonitorService : Service() {
         private const val TICK_MS = 5_000L
         /** The friends list polls every ~5s; skip while that timestamp is fresh. */
         private const val UI_POLL_GRACE_MS = 20_000L
-        private const val SHORT_BACKOFF_MS = 60_000L
-        private const val LONG_BACKOFF_MS = 5 * 60_000L
+        private const val SHORT_BACKOFF_MS = 5_000L
+        private const val LONG_BACKOFF_MS = 60_000L
     }
 }

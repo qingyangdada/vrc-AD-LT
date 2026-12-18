@@ -19,6 +19,7 @@ import com.vrc.friendtracker.data.security.TokenStore
 import com.vrc.friendtracker.sync.FriendNotifier
 import com.vrc.friendtracker.sync.MonitorService
 import com.vrc.friendtracker.sync.SyncManager
+import com.vrc.friendtracker.sync.VrChatPipeline
 import com.vrc.friendtracker.update.UpdateCenter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,6 +41,8 @@ class VrApp : Application() {
     lateinit var syncManager: SyncManager
         private set
     lateinit var notifier: FriendNotifier
+        private set
+    lateinit var pipeline: VrChatPipeline
         private set
     lateinit var updateCenter: UpdateCenter
         private set
@@ -67,6 +70,7 @@ class VrApp : Application() {
         database = AppDatabase.get(this)
         authRepository = AuthRepository(api, tokenStore, settingsRepo, database.historyDao())
         syncManager = SyncManager(
+            database,
             api,
             database.friendDao(),
             database.historyDao(),
@@ -81,9 +85,19 @@ class VrApp : Application() {
             database.worldDao(),
             settingsRepo,
         )
+        pipeline = VrChatPipeline(
+            tokenStore,
+            settingsRepo,
+        ) { type, content ->
+            syncManager.handlePipelineEvent(type, content)
+            // Push events should reach the notification cursor immediately,
+            // while the regular 5s pass remains a safety net.
+            notifier.notifyWatchedChanges()
+        }
         setupImageLoader()
         updateCenter = UpdateCenter(this)
         _sessionActive.value = tokenStore.authToken != null
+        if (_sessionActive.value) pipeline.start()
         // Drop the old 15-minute system fallback scheduled by previous builds;
         // real-time is now the 5s foreground/monitor loop only.
         WorkManager.getInstance(this).cancelUniqueWork(SYNC_WORK_NAME)
@@ -205,10 +219,12 @@ class VrApp : Application() {
     }
     fun onLoginSuccess() {
         _sessionActive.value = true
+        pipeline.start()
         ensureMonitorRunning()
     }
 
     fun onLogout() {
+        pipeline.stop()
         _sessionActive.value = false
         stopMonitorService()
     }

@@ -69,6 +69,8 @@ import com.vrc.friendtracker.data.db.HistoryEventEntity
 import com.vrc.friendtracker.data.db.HistoryType
 import com.vrc.friendtracker.data.db.WorldEntity
 import com.vrc.friendtracker.ui.AppViewModelFactory
+import com.vrc.friendtracker.ui.BioUrlText
+import com.vrc.friendtracker.ui.LinkifiedBioText
 import com.vrc.friendtracker.ui.UserAvatar
 import com.vrc.friendtracker.ui.WorldDetailSheet
 import com.vrc.friendtracker.ui.copyWorldName
@@ -400,7 +402,7 @@ private fun BioCard(friend: FriendEntity) {
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(8.dp))
-                Text(bio, style = MaterialTheme.typography.bodyMedium)
+                LinkifiedBioText(bio, style = MaterialTheme.typography.bodyMedium)
             } else if (note == null) {
                 Text(
                     "简介",
@@ -413,10 +415,13 @@ private fun BioCard(friend: FriendEntity) {
             if (!links.isNullOrEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "链接：\n${links.joinToString("\n")}",
+                    "链接：",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
+                links.forEach { link ->
+                    BioUrlText(link)
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 package com.vrc.friendtracker.ui.friends
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vrc.friendtracker.VrApp
@@ -14,6 +15,7 @@ import com.vrc.friendtracker.data.db.WorldEntity
 import com.vrc.friendtracker.sync.SyncOutcome
 import com.vrc.friendtracker.util.InstanceUtil
 import com.vrc.friendtracker.util.Status
+import com.vrc.friendtracker.util.TimeUtil
 import com.vrc.friendtracker.util.formatChange
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -172,47 +174,71 @@ class FriendsViewModel(private val app: VrApp) : ViewModel() {
     /** Per-friend dedupe so a presence flap cannot spam identical notices. */
     private val lastNoticeByFriend = HashMap<String, Pair<String, Long>>()
 
+    /** Serializes sync cycles. A manual refresh used to be dropped outright
+     *  when the 5s poll happened to be in flight, which is why the list only
+     *  filled in after several taps; now it queues and always runs.
+     *  Declared before init: the poll loop below starts during construction,
+     *  so initializing this after init could hand it a null Mutex (which made
+     *  the first sync back off for 30 seconds on cold start). */
+    private val syncLock = Mutex()
+    private val refreshQueued = AtomicBoolean(false)
+
+    /** Cold-start timing: logged once so a slow first friend-list load can be
+     *  measured from a copied diagnostic log instead of guessed at. */
+    private val startupAt = SystemClock.elapsedRealtime()
+    private var startupReported = false
+
     init {
+        // Claim the in-app polling slot immediately. Otherwise a MonitorService
+        // tick that started just before the UI opened can hold SyncManager's
+        // mutex and delay the first friend-list request.
+        app.touchUiPoll()
         viewModelScope.launch { loadOwnProfile() }
         viewModelScope.launch {
             while (true) {
+                val cycleStartedAt = SystemClock.elapsedRealtime()
+                var waitAfterCycle = MIN_POLL_MS
                 try {
-                val poll = MIN_POLL_MS
-                // Run the whole cycle off the main thread so 5s polling never
-                // steals frames while the user is scrolling the list. The auto
-                // poll stays a light sync every ~5s; the complete sync (full
-                // profiles, trust ranks, notes, offline friends) only happens
-                // on a manual refresh.
-                val outcome = withContext(Dispatchers.Default) { runSync(light = true) }
-                when (outcome) {
-                    SyncOutcome.AuthExpired -> {
-                        app.onLogout()
-                        break
+                    // Run the whole cycle off the main thread so polling never
+                    // steals frames while the user is scrolling the list. The
+                    // detail queue is independent, so presence is never held
+                    // behind profile/world requests.
+                    val outcome = withContext(Dispatchers.Default) { runSync(light = true) }
+                    if (!startupReported && outcome is SyncOutcome.Done) {
+                        startupReported = true
+                        app.settingsRepo.logDiagnostic(
+                            "SYNC",
+                            "首次同步完成，用时 " + (SystemClock.elapsedRealtime() - startupAt) +
+                                "ms，好友 " + outcome.friendCount + " 位",
+                        )
                     }
-                    is SyncOutcome.Failed -> {
-                        // Back off after rate limiting / repeated errors.
-                        delay(BACKOFF_MS)
+                    when (outcome) {
+                        SyncOutcome.AuthExpired -> {
+                            app.onLogout()
+                            break
+                        }
+                        is SyncOutcome.Failed -> {
+                            // Only rate limiting needs the long cooldown; a
+                            // transient network failure retries at normal pace.
+                            if (outcome.message.contains("限流")) {
+                                waitAfterCycle = BACKOFF_MS
+                            }
+                        }
+                        is SyncOutcome.Done -> Unit
                     }
-                    is SyncOutcome.Done -> Unit
-                }
-                    delay(poll)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     app.settingsRepo.logDiagnostic(
                         "SYNC", "LOOP: " + (e.message ?: e.javaClass.simpleName)
                     )
-                    delay(BACKOFF_MS)
+                    waitAfterCycle = BACKOFF_MS
                 }
+                val elapsed = SystemClock.elapsedRealtime() - cycleStartedAt
+                delay((waitAfterCycle - elapsed).coerceAtLeast(500L))
             }
         }
     }
-
-    /** Serializes sync cycles. A manual refresh used to be dropped outright
-     *  when the 5s poll happened to be in flight, which is why the list only
-     *  filled in after several taps; now it queues and always runs. */
-    private val syncLock = Mutex()
-    private val refreshQueued = AtomicBoolean(false)
 
     fun refresh() {
         // Coalesce repeated taps, but never drop the request just because a
@@ -382,16 +408,37 @@ class FriendsViewModel(private val app: VrApp) : ViewModel() {
                         }
                     }
                     else -> {
-                        // Online friends without a room follow the status-light
-                        // order (blue, green, yellow, red); ties go by name.
-                        val sa = Status.priority(a.status, a.isOnline)
-                        val sb = Status.priority(b.status, b.isOnline)
-                        if (sa != sb) sa - sb
-                        else a.displayName.compareTo(b.displayName, ignoreCase = true)
+                        when {
+                            // Online friends without a room always precede the
+                            // offline section.
+                            ca != cb -> ca - cb
+                            // Offline friends: most recently active first, the
+                            // longest-absent friends sink to the bottom.
+                            ca == 3 -> {
+                                val activeA = offlineLastActiveAt(a)
+                                val activeB = offlineLastActiveAt(b)
+                                if (activeA != activeB) activeB.compareTo(activeA)
+                                else a.displayName.compareTo(b.displayName, ignoreCase = true)
+                            }
+                            // Online friends without a room follow the status-light
+                            // order (blue, green, yellow, red); ties go by name.
+                            else -> {
+                                val sa = Status.priority(a.status, a.isOnline)
+                                val sb = Status.priority(b.status, b.isOnline)
+                                if (sa != sb) sa - sb
+                                else a.displayName.compareTo(b.displayName, ignoreCase = true)
+                            }
+                        }
                     }
                 }
             }
         }
+
+    private fun offlineLastActiveAt(friend: FriendEntity): Long {
+        return TimeUtil.parseIsoToEpoch(friend.lastActivity)
+            ?: TimeUtil.parseIsoToEpoch(friend.lastLogin)
+            ?: friend.lastActiveAt
+    }
 
     private fun listCategory(friend: FriendEntity): Int = when {
         !friend.isOnline -> 3

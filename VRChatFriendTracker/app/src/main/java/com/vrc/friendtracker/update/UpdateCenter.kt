@@ -7,6 +7,7 @@ import com.vrc.friendtracker.VrApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -67,6 +68,9 @@ class UpdateCenter(private val app: VrApp) {
         launchCheckStarted = true
         _state.value = State.Checking
         scope.launch {
+            // Let the first presence request own the connection. The update
+            // check is not urgent and must not compete with the friend list.
+            delay(5_000L)
             val result = runCatching {
                 UpdateChecker.check(currentVersionName, currentVersionCode)
             }.getOrElse { CheckResult.Error(it.message ?: "网络错误") }

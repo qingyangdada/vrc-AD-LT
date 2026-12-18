@@ -49,6 +49,12 @@ class SettingsRepo(context: Context) {
     private val _autoLoginEnabled = MutableStateFlow(prefs.getBoolean(KEY_AUTO_LOGIN, true))
     val autoLoginEnabled: StateFlow<Boolean> = _autoLoginEnabled.asStateFlow()
 
+    /** Set only after the one-time full profile bootstrap has filled every
+     *  known friend row. Kept in settings so a killed/backgrounded app resumes
+     *  the remaining work instead of showing an empty-looking cache forever. */
+    private val _profileBootstrapDone = MutableStateFlow(prefs.getBoolean(KEY_PROFILE_BOOTSTRAP_DONE, false))
+    val profileBootstrapDone: StateFlow<Boolean> = _profileBootstrapDone.asStateFlow()
+
 
     /** Highest history-event id already turned into notifications. */
     fun getNotifyCursor(): Long = prefs.getLong(KEY_NOTIFY_CURSOR, 0L)
@@ -83,6 +89,20 @@ class SettingsRepo(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_LOGIN, enabled).apply()
         _autoLoginEnabled.value = enabled
     }
+
+    fun setProfileBootstrapDone(done: Boolean) {
+        prefs.edit().putBoolean(KEY_PROFILE_BOOTSTRAP_DONE, done).apply()
+        _profileBootstrapDone.value = done
+    }
+
+    /** Account whose one-time complete friend-list bootstrap has finished. */
+    val lastFullSyncUsername: String?
+        get() = prefs.getString(KEY_LAST_FULL_SYNC_USERNAME, null)
+
+    fun setLastFullSyncUsername(value: String?) {
+        if (value.isNullOrBlank()) prefs.edit().remove(KEY_LAST_FULL_SYNC_USERNAME).apply()
+        else prefs.edit().putString(KEY_LAST_FULL_SYNC_USERNAME, value).apply()
+    }
     fun setLastSyncAt(value: Long) {
         prefs.edit().putLong(KEY_LAST_SYNC_AT, value).apply()
         _lastSyncAt.value = value
@@ -102,9 +122,13 @@ class SettingsRepo(context: Context) {
     fun logDiagnostic(tag: String, message: String) {
         val stamp = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         val line = "[$stamp] $tag: $message"
-        val updated = (_diagnostics.value + line).takeLast(60)
-        _diagnostics.value = updated
-        prefs.edit().putString(KEY_DIAGNOSTICS, updated.joinToString("\n")).apply()
+        // Profile backfills now log from several concurrent requests; the
+        // read-modify-write must be atomic or lines get lost.
+        synchronized(this) {
+            val updated = (_diagnostics.value + line).takeLast(60)
+            _diagnostics.value = updated
+            prefs.edit().putString(KEY_DIAGNOSTICS, updated.joinToString("\n")).apply()
+        }
     }
 
     /** Crash stack trace saved by the global exception handler (if any). */
@@ -114,8 +138,10 @@ class SettingsRepo(context: Context) {
         prefs.edit().remove(KEY_CRASH_INFO).apply()
     }
     fun clearDiagnostics() {
-        prefs.edit().remove(KEY_DIAGNOSTICS).apply()
-        _diagnostics.value = emptyList()
+        synchronized(this) {
+            prefs.edit().remove(KEY_DIAGNOSTICS).apply()
+            _diagnostics.value = emptyList()
+        }
     }
 
     fun addFailedImageHost(host: String) {
@@ -136,6 +162,7 @@ class SettingsRepo(context: Context) {
         _friendCoverEnabled.value = true
         _monitorEnabled.value = false
         _autoLoginEnabled.value = true
+        _profileBootstrapDone.value = false
         _lastSyncAt.value = 0L
         _lastSyncError.value = null
         _ownDisplayName.value = null
@@ -157,6 +184,8 @@ class SettingsRepo(context: Context) {
         const val KEY_CRASH_INFO = "crash_info"
         const val KEY_NOTIFY_CURSOR = "notify_cursor"
         const val KEY_IGNORED_UPDATE = "ignored_update_version"
+        const val KEY_PROFILE_BOOTSTRAP_DONE = "profile_bootstrap_done"
+        const val KEY_LAST_FULL_SYNC_USERNAME = "last_full_sync_username"
 
     }
 }

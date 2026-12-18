@@ -1,7 +1,7 @@
 {
-  "versionName": "1.8.6",
-  "versionCode": 119,
-  "apkUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases/download/1.8.6/VRChatFriendTracker-1.8.6-debug.apk",
+  "versionName": "1.8.7",
+  "versionCode": 121,
+  "apkUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases/download/1.8.7/VRChatFriendTracker-1.8.7-debug.apk",
   "pageUrl": "https://github.com/qingyangdada/vrc-AD-LT/releases",
-  "notes": "1.8.6 更新内容（修复版，versionCode 119）：\n1. 新增启动更新检查：每次打开应用都会自动检查 GitHub 最新版本，不再依赖登录状态。\n2. 新版本弹窗提供「更新」与「知道了」：点「更新」自动跳转浏览器下载。\n3. 点「知道了」会忽略当前版本的自动弹窗，下次启动不再重复弹出。\n4. 设置 → 版本更新仍会保留新版本卡片、更新说明和「更新」按钮，可随时手动更新。\n5. 版本号保持 1.8.6，版本代码提升到 119，可覆盖修复前的 1.8.6 安装。"
+  "notes": "1. 修改了等级颜色显示\n2. 好友列表链接可以点击跳转\n3. 离线好友 离线时间越长越靠后\n4. 修改了调取逻辑"
 }

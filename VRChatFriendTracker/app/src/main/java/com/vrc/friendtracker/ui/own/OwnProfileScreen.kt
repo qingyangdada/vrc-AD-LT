@@ -83,6 +83,7 @@ import com.vrc.friendtracker.data.api.dto.UpdateProfileBody
 import com.vrc.friendtracker.data.api.dto.UpdateUserBody
 import com.vrc.friendtracker.data.api.dto.UserDto
 import com.vrc.friendtracker.data.api.VrChatApiService
+import com.vrc.friendtracker.ui.LinkifiedBioText
 import com.vrc.friendtracker.ui.UserAvatar
 import com.vrc.friendtracker.ui.appFrom
 import com.vrc.friendtracker.util.Status
@@ -469,7 +470,7 @@ private fun OwnProfileContent(
                     }
                     Spacer(Modifier.height(10.dp))
                     if (!user.bio.isNullOrBlank()) {
-                        Text(
+                        LinkifiedBioText(
                             user.bio,
                             style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
                             color = MaterialTheme.colorScheme.onSurface,

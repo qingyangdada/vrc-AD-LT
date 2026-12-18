@@ -137,6 +137,7 @@ import com.vrc.friendtracker.data.api.dto.WorldDto
 import com.vrc.friendtracker.data.db.FriendEntity
 import com.vrc.friendtracker.data.db.WorldEntity
 import com.vrc.friendtracker.ui.AppViewModelFactory
+import com.vrc.friendtracker.ui.LinkifiedBioText
 import com.vrc.friendtracker.ui.UserAvatar
 import com.vrc.friendtracker.ui.WorldCoverBackdrop
 import com.vrc.friendtracker.ui.appFrom
@@ -1027,7 +1028,7 @@ private fun FriendCard(
                     )
                 }
                 if (bioText != null) {
-                    Text(
+                    LinkifiedBioText(
                         text = bioText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

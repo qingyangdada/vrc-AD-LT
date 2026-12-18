@@ -16,7 +16,7 @@ object Network {
     private val cookieLock = Any()
 
     const val BASE_URL = "https://api.vrchat.cloud/api/1/"
-    const val USER_AGENT = "VRCFriendTracker/1.4.4 (personal friend tracker)"
+    const val USER_AGENT = "VRCFD/1.8.7 (personal friend tracker)"
 
     val json: Json = Json {
         ignoreUnknownKeys = true
@@ -26,8 +26,10 @@ object Network {
 
     fun createApi(tokenStore: TokenStore): VrChatApiService {
         val client = OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            // A stalled request must not hold the 5s presence loop for half a
+            // minute. Uploads keep a longer write budget separately.
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 val original = chain.request()

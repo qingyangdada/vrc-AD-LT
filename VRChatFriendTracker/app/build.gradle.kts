@@ -14,8 +14,8 @@ android {
         applicationId = "com.vrc.friendtracker"
         minSdk = 26
         targetSdk = 35
-        versionCode = 119
-        versionName = "1.8.6"
+        versionCode = 121
+        versionName = "1.8.7"
     }
 
     buildTypes {

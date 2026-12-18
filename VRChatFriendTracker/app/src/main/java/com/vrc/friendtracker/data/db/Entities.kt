@@ -40,6 +40,9 @@ data class FriendEntity(
     val lastLogin: String?,
     val lastActivity: String?,
     val lastPlatform: String?,
+    /** Epoch millis derived from lastActivity/lastLogin; used to keep active
+     *  friends ahead of long-dormant ones when the detail queue is busy. */
+    val lastActiveAt: Long = 0L,
     /** When the full profile (with tags) was last fetched for this friend. */
     val tagsCheckedAt: Long,
     /** When the public profile (bio / pronouns) was last fetched for this friend. */

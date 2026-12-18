@@ -41,14 +41,15 @@ enum class TrustRank(val en: String, val sortOrder: Int) {
     }
 }
 
-/** Name color per trust rank: User -> green, Known User -> yellow,
- *  Trusted User -> purple; everyone else uses the default text color.
+/** Name color per trust rank: Visitor -> white, New User -> blue,
+ *  User -> green, Known User -> yellow, Trusted User -> purple.
  *  Dark theme uses bright tints; light theme uses darker shades for contrast. */
 fun trustNameColor(rank: TrustRank, isDark: Boolean): Color = when (rank) {
-    // User = green, Known User = yellow, Trusted User = purple; all other
-    // ranks fall back to the theme default text color (white in dark mode).
+    // Visitor is explicitly white on the OLED/dark theme. Pure white would be
+    // unreadable in light mode, so that theme uses a neutral dark grey.
+    TrustRank.VISITOR -> if (isDark) Color.White else Color(0xFF5F6368)
+    TrustRank.NEW_USER -> if (isDark) Color(0xFF64B5F6) else Color(0xFF1976D2)
     TrustRank.USER -> if (isDark) Color(0xFF66BB6A) else Color(0xFF2E7D32)
     TrustRank.KNOWN_USER -> if (isDark) Color(0xFFFFD54F) else Color(0xFFF9A825)
     TrustRank.TRUSTED_USER -> if (isDark) Color(0xFFCE93D8) else Color(0xFF7B1FA2)
-    else -> Color.Unspecified
 }

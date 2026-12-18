@@ -1,9 +1,12 @@
 package com.vrc.friendtracker.sync
 
 import com.vrc.friendtracker.data.api.VrChatApiService
+import com.vrc.friendtracker.data.api.Network
 import com.vrc.friendtracker.data.api.dto.LimitedUserDto
+import com.vrc.friendtracker.data.api.dto.PublicProfileDto
 import com.vrc.friendtracker.data.api.dto.UserDto
 import com.vrc.friendtracker.data.api.dto.UserNoteDto
+import com.vrc.friendtracker.data.db.AppDatabase
 import com.vrc.friendtracker.data.db.FriendDao
 import com.vrc.friendtracker.data.db.FriendEntity
 import com.vrc.friendtracker.data.db.HistoryDao
@@ -14,10 +17,28 @@ import com.vrc.friendtracker.data.db.WorldEntity
 import com.vrc.friendtracker.data.repo.SettingsRepo
 import com.vrc.friendtracker.data.security.TokenStore
 import com.vrc.friendtracker.util.InstanceUtil
+import com.vrc.friendtracker.util.TimeUtil
 import com.vrc.friendtracker.util.TrustRank
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
+import androidx.room.withTransaction
 import retrofit2.HttpException
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 sealed class SyncOutcome {
     data class Done(val friendCount: Int, val changeCount: Int) : SyncOutcome()
@@ -36,6 +57,7 @@ sealed class SyncOutcome {
  *    only be derived from full profiles via GET /users/{id})
  */
 class SyncManager(
+    private val database: AppDatabase,
     private val api: VrChatApiService,
     private val friendDao: FriendDao,
     private val historyDao: HistoryDao,
@@ -44,17 +66,32 @@ class SyncManager(
     private val tokenStore: TokenStore,
 ) {
 
+    /** Presence REST calls must remain quick; detail work runs on its own
+     *  scope/mutex so a slow profile or world response cannot delay the next
+     *  friend-list tick. */
+    /** Bounded parallelism for optional world/profile requests. A low cap
+     *  keeps the 5s poll fast without bursting VRChat into a rate-limit ban. */
+    private val DETAIL_FETCH_CONCURRENCY = 3
+
     private val mutex = Mutex()
+    private val detailMutex = Mutex()
+    private val detailScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val detailRequests = Channel<DetailRequest>(Channel.UNLIMITED)
+    private val profileFetchPermits = Semaphore(DETAIL_FETCH_CONCURRENCY)
+    private val inFlightProfiles = ConcurrentHashMap.newKeySet<String>()
+    /** Recently failed profile ids stay out of the head of the queue for a
+     *  short time, otherwise one broken avatar would starve everyone below it. */
+    private val profileRetryAfter = ConcurrentHashMap<String, Long>()
     /** Short in-memory cooldown per friend/transition so VRChat presence
      *  flapping (offline/online/room toggling within seconds) cannot produce
      *  a burst of duplicate history events and duplicate alerts. */
-    private val flapCooldowns = HashMap<String, Long>()
+    private val flapCooldowns = ConcurrentHashMap<String, Long>()
     private val EVENT_FLAP_MS = 60_000L
 
     /** Consecutive light polls a still-"online" friend was missing from the
      *  online list. Two misses are required before flipping them offline so a
      *  single partial/flaky response cannot produce a false "went offline". */
-    private val missingOnlineStreak = HashMap<String, Int>()
+    private val missingOnlineStreak = ConcurrentHashMap<String, Int>()
     private val MISSING_OFFLINE_STRIKES = 2
 
     /** The 5s poll stays cheap (friends list only), but every
@@ -64,6 +101,60 @@ class SyncManager(
     private val PROFILE_BACKFILL_EVERY_TICKS = 12
     private val PROFILE_BACKFILL_BATCH = 5
     private var lightTicks = 0
+    private var lastBackgroundDetailAt = 0L
+    @Volatile
+    private var profileBootstrapQueued = false
+    private var lastBootstrapAttemptAt = 0L
+
+    private data class DetailRequest(
+        val limit: Int,
+        val forceAll: Boolean,
+        val includeNotes: Boolean,
+        val includeWatched: Boolean,
+        val reason: String,
+    )
+
+    init {
+        detailScope.launch {
+            for (request in detailRequests) {
+                if (tokenStore.authToken == null) continue
+                detailMutex.withLock {
+                    val started = System.currentTimeMillis()
+                    try {
+                        if (request.includeNotes) syncUserNotes()
+                        // Only fill worlds for friends that are online now.
+                        refreshWorlds(limit = if (request.forceAll) 20 else 5)
+                        val fetched = refreshProfiles(
+                            limit = request.limit,
+                            forceAll = request.forceAll,
+                        )
+                        if (request.includeWatched && !request.forceAll) refreshWatchedFriends()
+                        if (request.forceAll) {
+                            val remaining = friendDao.getAll().count { it.profileCheckedAt <= 0L }
+                            if (remaining == 0) {
+                                settingsRepo.setProfileBootstrapDone(true)
+                            }
+                            settingsRepo.logDiagnostic(
+                                "SYNC",
+                                "PROFILE: 初始化完成，资料 $fetched 位，剩余 $remaining 位，用时 " +
+                                    (System.currentTimeMillis() - started) + "ms",
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        settingsRepo.logDiagnostic(
+                            "SYNC",
+                            "PROFILE: " + request.reason + " 队列失败: " +
+                                (e.message ?: e.javaClass.simpleName),
+                        )
+                    } finally {
+                        if (request.forceAll) profileBootstrapQueued = false
+                    }
+                }
+            }
+        }
+    }
 
     suspend fun syncOnce(light: Boolean = false, forceOffline: Boolean = false): SyncOutcome {
         if (tokenStore.authToken == null) {
@@ -86,26 +177,73 @@ class SyncManager(
             val onlineIds = HashSet<String>()
             for (dto in online) {
                 onlineIds.add(dto.id)
-                applySnapshot(Snapshot.fromLimited(dto), tagsAuthoritative = false)
             }
-            val watched = friendDao.getWatched()
-            for (friend in watched) {
-                if (friend.isOnline && friend.id !in onlineIds) {
-                    try {
-                        fetchAndApplyProfile(friend.id)
-                    } catch (e: HttpException) {
-                        if (e.code() == 401) throw e
-                    } catch (_: Exception) {
-                        // transient error; retried on the next tick
-                    }
-                }
-            }
-            // Keep world names fresh so background alerts show readable room
-            // names instead of raw world/instance ids (no-op when cached).
-            refreshWorlds(limit = 5)
+            applySnapshots(online.map { Snapshot.fromLimited(it) }, tagsAuthoritative = false)
+            // Presence absence is enough; profile/world enrichment is queued
+            // separately so this monitor tick stays cheap and predictable.
+            markMissingOffline(onlineIds)
+            scheduleBackgroundDetail(
+                limit = 2,
+                reason = "monitor",
+            )
             0
         }
     }
+
+    /** Applies one push event without waiting for the next REST tick. Unknown
+     *  event shapes are ignored; the 5s poll remains the source of truth. */
+    suspend fun handlePipelineEvent(type: String, content: JsonObject) {
+        if (tokenStore.authToken == null) return
+        val event = type.lowercase()
+        if (!event.startsWith("friend-")) return
+
+        val userObj = content["user"] as? JsonObject ?: content
+        val id = userObj.string("id")
+            ?: content.string("userId")
+            ?: content.string("id")
+            ?: return
+        if (event == "friend-delete") {
+            mutex.withLock {
+                friendDao.deleteById(id)
+                historyDao.deleteForFriend(id)
+            }
+            settingsRepo.logDiagnostic("PIPE", "好友已删除: $id")
+            return
+        }
+
+        val dto = runCatching {
+            Network.json.decodeFromJsonElement(LimitedUserDto.serializer(), userObj)
+        }.getOrNull()
+        val existing = friendDao.getById(id)
+        if (dto == null && existing == null) return
+        val location = content.string("location") ?: dto?.location
+        val offline = event == "friend-offline" || location == "offline"
+        val online = event == "friend-online"
+        val base = if (dto != null) {
+            Snapshot.fromLimited(dto.copy(id = dto.id.ifBlank { id }))
+        } else {
+            Snapshot.fromExisting(existing!!)
+        }
+        val snapshot = base.copy(
+            id = id,
+            displayName = base.displayName.ifBlank { existing?.displayName ?: id },
+            location = if (offline) "offline" else location ?: base.location,
+            isOnlineOverride = when {
+                offline -> false
+                online -> true
+                else -> null
+            },
+        )
+        val changes = mutex.withLock { applySnapshots(listOf(snapshot), tagsAuthoritative = false) }
+        if (changes > 0) {
+            val name = existing?.displayName ?: dto?.displayName ?: id
+            settingsRepo.logDiagnostic("PIPE", "$event: $name")
+            scheduleBackgroundDetail(limit = 1, reason = "pipeline")
+        }
+    }
+
+    private fun JsonObject.string(key: String): String? =
+        (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 
     /** Shared result handling for every sync flavour. */
     private suspend fun runHandled(block: suspend () -> Int): SyncOutcome =
@@ -170,16 +308,21 @@ class SyncManager(
             settingsRepo.logDiagnostic("SYNC", "PROFILE: 会话失效，无法刷新好友资料")
             return
         }
-        mutex.withLock {
-            try {
-                fetchAndApplyProfile(friendId)
-            } catch (e: HttpException) {
-                if (e.code() == 401) throw e
-                settingsRepo.logDiagnostic("SYNC", "PROFILE: 刷新好友资料失败 HTTP " + e.code())
-            } catch (e: Exception) {
-                // Logged instead of swallowed so "刷新没用" is diagnosable.
-                settingsRepo.logDiagnostic("SYNC", "PROFILE: 刷新好友资料失败 " + (e.message ?: e.javaClass.simpleName))
+        if (!inFlightProfiles.add(friendId)) return
+        try {
+            profileFetchPermits.withPermit {
+                try {
+                    fetchAndApplyProfile(friendId)
+                } catch (e: HttpException) {
+                    if (e.code() == 401) throw e
+                    settingsRepo.logDiagnostic("SYNC", "PROFILE: 刷新好友资料失败 HTTP " + e.code())
+                } catch (e: Exception) {
+                    // Logged instead of swallowed so "刷新没用" is diagnosable.
+                    settingsRepo.logDiagnostic("SYNC", "PROFILE: 刷新好友资料失败 " + (e.message ?: e.javaClass.simpleName))
+                }
             }
+        } finally {
+            inFlightProfiles.remove(friendId)
         }
         val refreshed = friendDao.getById(friendId)
         val refreshedBio = refreshed?.bio
@@ -202,6 +345,8 @@ class SyncManager(
         val base = Snapshot.fromFull(user)
         val profile = try {
             api.getProfile(user.id)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: HttpException) {
             if (e.code() == 401) throw e
             logProfileFailure(user, "HTTP " + e.code())
@@ -226,19 +371,51 @@ class SyncManager(
 
     /** Remembers the last profile failure per friend so a broken 简介 shows up
      *  once in 诊断信息 instead of on every cycle. */
-    private val profileFailLogged = HashMap<String, String>()
+    private val profileFailLogged = ConcurrentHashMap<String, String>()
 
     private fun logProfileFailure(user: UserDto, reason: String) {
-        if (profileFailLogged[user.id] == reason) return
-        profileFailLogged[user.id] = reason
+        // Concurrent profile fetches must not corrupt this diagnostic cache.
+        val previous = profileFailLogged.put(user.id, reason)
+        if (previous == reason) return
         settingsRepo.logDiagnostic("SYNC", "PROFILE: " + user.displayName + " 简介接口失败 " + reason)
+    }
+
+    private fun logProfileFailure(friendId: String, displayName: String, reason: String) {
+        val previous = profileFailLogged.put(friendId, reason)
+        if (previous == reason) return
+        settingsRepo.logDiagnostic("SYNC", "PROFILE: " + displayName + " 简介接口失败 " + reason)
+    }
+
+    /** Public profile first: it carries the bio, pronouns, trust tags and
+     *  avatar in one request. The larger /users object is only a fallback. */
+    private suspend fun fetchProfileSnapshot(friend: FriendEntity): Snapshot? {
+        try {
+            val profile = api.getProfile(friend.id)
+            if (!profile.trustTags.isNullOrEmpty() || !profile.tags.isNullOrEmpty() ||
+                !profile.userIcon.isNullOrBlank() || !profile.bio.isNullOrBlank()) {
+                profileFailLogged.remove(friend.id)
+                return Snapshot.fromPublicProfile(profile, friend)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HttpException) {
+            if (e.code() == 401 || e.code() == 429) throw e
+            logProfileFailure(friend.id, friend.displayName, "profile HTTP " + e.code())
+        } catch (e: Exception) {
+            logProfileFailure(friend.id, friend.displayName, e.javaClass.simpleName)
+        }
+        // Fallback for accounts/endpoints where /profile is sparse. This path
+        // is intentionally slower but preserves the old reliability behaviour.
+        val user = api.getUser(friend.id)
+        return bioSnapshot(user)
     }
 
     /** Full-profile fetch for one friend, plus world-name cache fill. */
     private suspend fun fetchAndApplyProfile(friendId: String) {
-        val user = api.getUser(friendId)
-        applySnapshot(bioSnapshot(user), tagsAuthoritative = true)
-        val parts = InstanceUtil.parseLocation(user.location)
+        val friend = friendDao.getById(friendId) ?: return
+        val snapshot = fetchProfileSnapshot(friend) ?: return
+        applySnapshot(snapshot, tagsAuthoritative = true)
+        val parts = InstanceUtil.parseLocation(snapshot.location ?: friend.location)
         if (parts.worldId != null) {
             val cached = worldDao.getById(parts.worldId)
             if (cached == null) {
@@ -259,59 +436,194 @@ class SyncManager(
         val watched = friendDao.getWatched()
         if (watched.isEmpty()) return
         for (friend in watched) {
+            if (!inFlightProfiles.add(friend.id)) continue
             try {
-                fetchAndApplyProfile(friend.id)
+                profileFetchPermits.withPermit { fetchAndApplyProfile(friend.id) }
             } catch (e: HttpException) {
                 if (e.code() == 401) throw e
             } catch (_: Exception) {
                 // transient error; retried next cycle
+            } finally {
+                inFlightProfiles.remove(friend.id)
             }
         }
     }
 
     private suspend fun performSync(light: Boolean, forceOffline: Boolean): Int {
+        val presenceStartedAt = System.currentTimeMillis()
         var changes = 0
+        val accountKey = tokenStore.username?.trim()?.lowercase().orEmpty()
+            .ifBlank { "default" }
+        // The old implementation treated a non-empty Room cache as "already
+        // initialised". That skipped the complete online+offline bootstrap for
+        // upgrades and for accounts that had cached rows from an older build.
+        // Track completion per account instead.
+        val initialBootstrap = friendDao.count() == 0 ||
+            settingsRepo.lastFullSyncUsername != accountKey
+        if (initialBootstrap) {
+            // Force one complete profile pass for this account. It is persisted
+            // separately from the friend-list flag so an interrupted bootstrap
+            // resumes after restart instead of looking complete.
+            settingsRepo.setProfileBootstrapDone(false)
+        }
+        val fullList = forceOffline || initialBootstrap
         if (!light) {
             // Validate the session early so an expired token is detected fast.
             api.getCurrentUser()
         }
-        // Online friends stay real-time. Offline friends are only refreshed on
-        // a manual refresh (forceOffline), keeping the auto poll loop lean and
-        // the list free of churn.
-        val online = fetchAllFriends(offline = false)
-        val onlineIds = online.mapTo(HashSet()) { it.id }
-        for (dto in online) changes += applySnapshot(Snapshot.fromLimited(dto), tagsAuthoritative = false)
-        if (forceOffline) {
-            val offline = fetchAllFriends(offline = true)
-            for (dto in offline) changes += applySnapshot(Snapshot.fromLimited(dto), tagsAuthoritative = false)
+        // Online friends stay real-time. Offline friends are refreshed on a
+        // manual full sync and once during the first login bootstrap. After
+        // that the automatic loop stays lean.
+        val online: List<LimitedUserDto>
+        val offline: List<LimitedUserDto>?
+        if (fullList) {
+            // Run both list requests concurrently, but publish each online page
+            // as soon as it arrives. The offline list is applied only after the
+            // online ids are known, so a broad offline response can never undo
+            // a fresh online presence update.
+            val fetched = coroutineScope {
+                val offlineDeferred = async { fetchAllFriends(offline = true) }
+                var onlineChanges = 0
+                val onlineList = fetchAllFriends(offline = false) { page ->
+                    if (page.isNotEmpty()) {
+                        onlineChanges += applySnapshots(
+                            page.map { Snapshot.fromLimited(it) },
+                            tagsAuthoritative = false,
+                        )
+                    }
+                }
+                Triple(onlineList, offlineDeferred.await(), onlineChanges)
+            }
+            online = fetched.first
+            offline = fetched.second
+            changes += fetched.third
         } else {
+            // Publish each page as soon as it arrives. The final list is still
+            // merged below for the offline check, but the UI no longer waits
+            // for a second page before showing the first 100 friends.
+            online = fetchAllFriends(offline = false) { page ->
+                if (page.isNotEmpty()) {
+                    changes += applySnapshots(
+                        page.map { Snapshot.fromLimited(it) },
+                        tagsAuthoritative = false,
+                    )
+                }
+            }
+            offline = null
+        }
+        val onlineIds = online.mapTo(HashSet()) { it.id }
+        if (fullList) {
+            // Some API responses include online friends in the offline result;
+            // never let those rows overwrite the live online snapshot.
+            val offlineOnly = offline.orEmpty()
+                .asSequence()
+                .filter { it.id !in onlineIds }
+                .map { Snapshot.fromLimited(it) }
+                .toList()
+            changes += applySnapshots(offlineOnly, tagsAuthoritative = false)
+            // Only mark the complete bootstrap after the offline pages have
+            // actually been received and committed. A failed request retries on
+            // the next tick rather than leaving a half-initialised cache.
+            settingsRepo.setLastFullSyncUsername(accountKey)
+            if (initialBootstrap) {
+                settingsRepo.logDiagnostic(
+                    "SYNC",
+                    "首次全量同步: 在线 ${online.size} 位, 离线/全量返回 ${offline.orEmpty().size} 位",
+                )
+            }
+        }
+        if (!forceOffline) {
             // Absence from the online list is the offline signal. Updating it
             // locally keeps online/offline accurate at the 5s poll cadence
             // without pulling the (much heavier) offline list every cycle.
             changes += markMissingOffline(onlineIds)
         }
-        changes += refreshWorlds(limit = 5)
+        val profileRows = friendDao.getAll()
+        val now = System.currentTimeMillis()
+        val shouldStartBootstrap = !settingsRepo.profileBootstrapDone.value &&
+            profileRows.isNotEmpty() && !profileBootstrapQueued &&
+            now - lastBootstrapAttemptAt >= 5L * 60 * 1000
+        if (shouldStartBootstrap) {
+            profileBootstrapQueued = true
+            lastBootstrapAttemptAt = now
+            scheduleDetailWork(
+                limit = Int.MAX_VALUE,
+                forceAll = true,
+                includeNotes = true,
+                includeWatched = true,
+                reason = "initial",
+            )
+        } else if (!light) {
+            scheduleDetailWork(
+                limit = 40,
+                forceAll = false,
+                includeNotes = true,
+                includeWatched = true,
+                reason = "manual",
+            )
+        }
         if (!light) {
-            // Manual refresh: a bigger budget so the visible profile details
-            // (avatar / trust rank / bio) fill in with far fewer refreshes.
-            changes += refreshProfiles(limit = 40)
-            refreshWatchedFriends()
-            syncUserNotes()
             logAvatarStats()
             logInstanceStats()
         } else {
             lightTicks++
             if (lightTicks % PROFILE_BACKFILL_EVERY_TICKS == 0) {
-                changes += refreshProfiles(limit = PROFILE_BACKFILL_BATCH)
+                scheduleBackgroundDetail(
+                    limit = PROFILE_BACKFILL_BATCH,
+                    reason = "maintenance",
+                )
             }
         }
+        val presenceElapsed = System.currentTimeMillis() - presenceStartedAt
+        if (presenceElapsed > 3_000L) {
+            settingsRepo.logDiagnostic(
+                "SYNC",
+                "presence 用时 ${presenceElapsed}ms（好友 ${online.size} 位）",
+            )
+        }
         return changes
+    }
+
+    private fun scheduleDetailWork(
+        limit: Int,
+        forceAll: Boolean,
+        includeNotes: Boolean,
+        includeWatched: Boolean,
+        reason: String,
+    ) {
+        val result = detailRequests.trySend(
+            DetailRequest(
+                limit = limit.coerceAtLeast(1),
+                forceAll = forceAll,
+                includeNotes = includeNotes,
+                includeWatched = includeWatched,
+                reason = reason,
+            )
+        )
+        if (result.isFailure) {
+            settingsRepo.logDiagnostic("SYNC", "PROFILE: 详情队列繁忙，稍后重试 ($reason)")
+        }
+    }
+
+    /** Background ticks are throttled so an initial full scan and the 5s
+     *  presence loop cannot build a large queue of duplicate detail jobs. */
+    private fun scheduleBackgroundDetail(limit: Int, reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastBackgroundDetailAt < 45_000L) return
+        lastBackgroundDetailAt = now
+        scheduleDetailWork(
+            limit = limit,
+            forceAll = false,
+            includeNotes = false,
+            includeWatched = false,
+            reason = reason,
+        )
     }
 
     /** Flips friends we still store as online to offline once they have been
      *  absent from the online list for [MISSING_OFFLINE_STRIKES] cycles. */
     private suspend fun markMissingOffline(onlineIds: Set<String>): Int {
-        var changes = 0
+        val offlineSnaps = ArrayList<Snapshot>()
         for (friend in friendDao.getOnline()) {
             if (friend.id in onlineIds) {
                 missingOnlineStreak.remove(friend.id)
@@ -323,9 +635,9 @@ class SyncManager(
                 continue
             }
             missingOnlineStreak.remove(friend.id)
-            changes += applySnapshot(offlineSnapshot(friend), tagsAuthoritative = false)
+            offlineSnaps += offlineSnapshot(friend)
         }
-        return changes
+        return applySnapshots(offlineSnaps, tagsAuthoritative = false)
     }
 
     /** Synthetic snapshot meaning "this friend is no longer online"; keeps all
@@ -424,12 +736,16 @@ class SyncManager(
         }
     }
 
-    private suspend fun fetchAllFriends(offline: Boolean): List<LimitedUserDto> {
+    private suspend fun fetchAllFriends(
+        offline: Boolean,
+        onPage: (suspend (List<LimitedUserDto>) -> Unit)? = null,
+    ): List<LimitedUserDto> {
         val all = mutableListOf<LimitedUserDto>()
         var offset = 0
         while (true) {
             val page = api.getFriends(offline = offline, offset = offset, number = 100)
             all += page
+            onPage?.invoke(page)
             if (page.size < 100 || offset >= 900) break
             offset += page.size
         }
@@ -442,98 +758,197 @@ class SyncManager(
         if (worldIds.isEmpty()) return 0
         val cached = worldDao.getByIds(worldIds).map { it.id }.toSet()
         val missing = worldIds.filterNot { it in cached }.take(limit)
-        var changes = 0
+        if (missing.isEmpty()) return 0
         val now = System.currentTimeMillis()
-        for (id in missing) {
-            try {
-                val world = api.getWorld(id)
-                worldDao.upsert(toWorldEntity(world, now))
-                changes++
-            } catch (e: HttpException) {
-                if (e.code() == 404) {
-                    // Cache a placeholder so we don't refetch a deleted/private world every cycle.
-                    worldDao.upsert(
-                        WorldEntity(
-                            id = id, name = "未知世界", thumbnailUrl = null,
-                            imageUrl = null, authorName = null, description = null,
-                            updatedAt = now
-                        )
-                    )
+        val fetched = ConcurrentHashMap<String, WorldEntity>()
+        val notFound = ConcurrentHashMap.newKeySet<String>()
+        coroutineScope {
+            val permits = Semaphore(DETAIL_FETCH_CONCURRENCY)
+            missing.map { id ->
+                async {
+                    permits.withPermit {
+                        try {
+                            fetched[id] = toWorldEntity(api.getWorld(id), now)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: HttpException) {
+                            if (e.code() == 401) throw e
+                            if (e.code() == 404) notFound += id
+                        } catch (_: Exception) {
+                            // transient network error; retried next sync
+                        }
+                    }
                 }
-                // other HTTP errors: skip this world for now
-            } catch (_: Exception) {
-                // transient network error; will be retried next sync
+            }.awaitAll()
+        }
+        val writes = ArrayList<WorldEntity>(missing.size)
+        for (id in missing) {
+            val world = fetched[id]
+            if (world != null) {
+                writes += world
+            } else if (id in notFound) {
+                // Cache a placeholder so we don't refetch a deleted/private
+                // world every cycle.
+                writes += WorldEntity(
+                    id = id, name = "未知世界", thumbnailUrl = null,
+                    imageUrl = null, authorName = null, description = null,
+                    updatedAt = now,
+                )
             }
         }
-        return changes
+        if (writes.isNotEmpty()) worldDao.upsertAll(writes)
+        return fetched.size
     }
 
     private val loggedNoAvatarIds: MutableSet<String> = java.util.Collections.synchronizedSet(java.util.HashSet())
 
-    /** Fetches full profiles: friends still missing an avatar URL first (so
-     *  avatars fill in fast), then the friends whose trust tags are oldest.
-     *  A compact diagnostic line is logged while the backfill is running. */
-    private suspend fun refreshProfiles(limit: Int): Int {
-        val noAvatar = friendDao.getMissingAvatarProfiles(limit = limit)
-        val rest = (limit - noAvatar.size).coerceAtLeast(0)
-        val never = if (rest > 0) friendDao.getNeverProfiled(limit = rest) else emptyList()
-        var staleBudget = rest - never.size
-        // One slot per cycle is reserved for friends whose bio is still empty
-        // so a bio that came back as an empty string is retried soon, without
-        // starving the trust-tag rotation of the remaining budget.
-        val bioBudget = if (staleBudget >= 2) 1 else 0
-        staleBudget -= bioBudget
-        val blankBio = if (bioBudget > 0) friendDao.getMissingBioProfiles(limit = bioBudget) else emptyList()
-        val stale = if (staleBudget > 0) friendDao.getStaleForProfileCheck(limit = staleBudget) else emptyList()
-        val targets = (noAvatar + never + blankBio + stale).distinctBy { it.id }
-        var changes = 0
-        var fetched = 0
-        var withAvatar = 0
-        for (friend in targets) {
-            try {
-                val user = api.getUser(friend.id)
-                fetched++
-                val snap = bioSnapshot(user)
-                if (!snap.avatarUrl.isNullOrBlank()) withAvatar++
-                if (friend.avatarUrl.isNullOrBlank() && snap.avatarUrl.isNullOrBlank()) {
-                    // The full profile really has no usable avatar URL; report
-                    // it once per friend so the cause is visible in diagnostics.
-                    if (loggedNoAvatarIds.add(friend.id)) {
-                        settingsRepo.logDiagnostic("SYNC", "PROFILE: " + friend.displayName + " has no avatar URL in full profile")
+    /** Fetches profiles in activity order. A full bootstrap deliberately
+     *  includes everyone once; routine work only touches stale/missing rows. */
+    private suspend fun refreshProfiles(limit: Int, forceAll: Boolean = false): Int {
+        val now = System.currentTimeMillis()
+        val targets = friendDao.getAll()
+            .asSequence()
+            .filter { (forceAll || needsProfileRefresh(it, now)) &&
+                (profileRetryAfter[it.id] ?: 0L) <= now }
+            .sortedWith(profilePriorityComparator())
+            .take(limit.coerceAtMost(5_000))
+            .toList()
+        if (targets.isEmpty()) return 0
+        if (forceAll) {
+            settingsRepo.logDiagnostic("SYNC", "PROFILE: 初始化队列 ${targets.size} 位好友")
+        }
+
+        val fetchedById = ConcurrentHashMap<String, Snapshot>()
+        val goneIds = ConcurrentHashMap.newKeySet<String>()
+        coroutineScope {
+            targets.map { friend ->
+                async {
+                    if (!inFlightProfiles.add(friend.id)) return@async
+                    try {
+                        profileFetchPermits.withPermit {
+                            try {
+                                fetchProfileSnapshot(friend)?.let { fetchedById[friend.id] = it }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: HttpException) {
+                                if (e.code() == 401 || e.code() == 429) throw e
+                                if (e.code() == 404) goneIds += friend.id
+                                profileRetryAfter[friend.id] = now + 5L * 60 * 1000
+                            } catch (_: Exception) {
+                                // Transient error; retried by the next detail pass.
+                                profileRetryAfter[friend.id] = now + 2L * 60 * 1000
+                            }
+                        }
+                    } finally {
+                        inFlightProfiles.remove(friend.id)
                     }
                 }
-                changes += applySnapshot(snap, tagsAuthoritative = true)
-            } catch (e: HttpException) {
-                if (e.code() == 401) throw e
-                if (e.code() == 404) {
-                    // Friend no longer exists; remove locally.
-                    friendDao.deleteById(friend.id)
-                    historyDao.deleteForFriend(friend.id)
+            }.awaitAll()
+        }
+
+        // Fetching is parallel, but all rows are committed by one transaction:
+        // history stays ordered and concurrent profile responses cannot race
+        // each other on the same friend row.
+        val snapshots = targets.mapNotNull { fetchedById[it.id] }
+        for (snapshot in snapshots) profileRetryAfter.remove(snapshot.id)
+        val changes = applySnapshots(snapshots, tagsAuthoritative = true)
+
+        val fetched = snapshots.size
+        val withAvatar = snapshots.count { !it.avatarUrl.isNullOrBlank() }
+        val missingAvatar = targets.count { it.avatarUrl.isNullOrBlank() }
+        for (friend in targets) {
+            val snap = fetchedById[friend.id] ?: continue
+            if (friend.avatarUrl.isNullOrBlank() && snap.avatarUrl.isNullOrBlank()) {
+                // The full profile really has no usable avatar URL; report it
+                // once per friend so the cause is visible in diagnostics.
+                if (loggedNoAvatarIds.add(friend.id)) {
+                    settingsRepo.logDiagnostic("SYNC", "PROFILE: " + friend.displayName + " has no avatar URL in full profile")
                 }
-                // Other statuses: skip this cycle, retry later.
-            } catch (_: Exception) {
-                // Transient error; retry next cycle.
             }
         }
-        if (fetched > 0 && noAvatar.isNotEmpty()) {
+        for (id in goneIds) {
+            // Friend no longer exists; remove locally.
+            friendDao.deleteById(id)
+            historyDao.deleteForFriend(id)
+        }
+        if (fetched > 0 && missingAvatar > 0) {
             settingsRepo.logDiagnostic(
-                "SYNC", "AVATAR backfill: fetched " + fetched + " profiles (" + withAvatar + " have avatar URL, " + noAvatar.size + " were missing)"
+                "SYNC", "AVATAR backfill: fetched " + fetched + " profiles (" + withAvatar + " have avatar URL, " + missingAvatar + " were missing)"
             )
         }
         return changes
     }
 
-    private suspend fun applySnapshot(snap: Snapshot, tagsAuthoritative: Boolean): Int {
-        val old = friendDao.getById(snap.id)
+    private fun needsProfileRefresh(friend: FriendEntity, now: Long): Boolean {
+        val activeAge = if (friend.lastActiveAt > 0L) now - friend.lastActiveAt else Long.MAX_VALUE
+        if (friend.avatarUrl.isNullOrBlank()) {
+            // Retry missing avatars while the friend is recent, but do not let
+            // a permanently unavailable image starve the queue forever.
+            if (!friend.isOnline && activeAge > 30L * 24 * 60 * 60 * 1000 &&
+                friend.profileCheckedAt > 0L && friend.tagsCheckedAt > 0L) return false
+            return true
+        }
+        if (friend.profileCheckedAt <= 0L || friend.tagsCheckedAt <= 0L) return true
+
+        // Once the first full bootstrap has run, dormant offline friends no
+        // longer consume automatic profile calls.
+        if (!friend.isOnline && activeAge > 30L * 24 * 60 * 60 * 1000) return false
+
+        val tagTtl = if (friend.isOnline) 24L * 60 * 60 * 1000 else 72L * 60 * 60 * 1000
+        if (now - friend.tagsCheckedAt > tagTtl) return true
+
+        val profileTtl = if (friend.isOnline) 2L * 60 * 60 * 1000 else 24L * 60 * 60 * 1000
+        if (now - friend.profileCheckedAt > profileTtl) return true
+
+        if (friend.bio.isNullOrBlank()) {
+            val blankBioTtl = if (friend.isOnline) 30L * 60 * 1000 else 24L * 60 * 60 * 1000
+            if (now - friend.profileCheckedAt > blankBioTtl) return true
+        }
+        return false
+    }
+
+    private fun profilePriorityComparator(): Comparator<FriendEntity> =
+        compareByDescending<FriendEntity> { it.isOnline }
+            .thenByDescending { it.notify }
+            .thenByDescending { it.pinned }
+            .thenByDescending { it.lastActiveAt }
+            .thenBy { it.tagsCheckedAt }
+
+    /** Builds a friend row and records any history events without writing it.
+     *  Keeping the write separate lets a whole friends page be committed in
+     *  one transaction. */
+    private suspend fun prepareSnapshot(
+        snap: Snapshot,
+        tagsAuthoritative: Boolean,
+        old: FriendEntity?,
+    ): PreparedSnapshot {
         val now = System.currentTimeMillis()
         val parts = InstanceUtil.parseLocation(snap.location)
         // Location is authoritative: "private"/"traveling"/"local" must CLEAR
         // the cached world id instead of keeping the stale one, otherwise every
         // poll looks like another room change and repeats the same notification.
-        val hasLocation = snap.location != null
-        val isOnline = if (hasLocation) parts.isOnline else old?.isOnline ?: false
+        val detailsOnly = snap.detailsOnly
+        val hasLocation = !detailsOnly && snap.location != null
+        val isOnline = if (detailsOnly) {
+            old?.isOnline ?: false
+        } else {
+            snap.isOnlineOverride
+                ?: if (hasLocation) parts.isOnline else old?.isOnline ?: false
+        }
         val newWorldId = if (hasLocation) parts.worldId else old?.worldId
         val newInstanceId = if (hasLocation) parts.instanceId else old?.instanceId
+        val parsedActiveAt = TimeUtil.parseIsoToEpoch(snap.lastActivity)
+            ?: TimeUtil.parseIsoToEpoch(snap.lastLogin)
+        // Do not rewrite this value on every 5s tick: an online friend is
+        // already top-priority, and changing a hidden timestamp would make
+        // Room re-emit rows and could reintroduce list jank.
+        val newLastActiveAt = if (detailsOnly) {
+            old?.lastActiveAt ?: 0L
+        } else when {
+            isOnline -> if (old?.isOnline == true) old.lastActiveAt else now
+            parsedActiveAt != null -> parsedActiveAt
+            else -> old?.lastActiveAt ?: 0L
+        }
 
         // Tags are only meaningful when they come from a full profile.
         val newTags = if (tagsAuthoritative && !snap.tags.isNullOrEmpty()) snap.tags else null
@@ -557,15 +972,17 @@ class SyncManager(
             isTroll = if (newTags != null) TrustRank.isTroll(newTags) else old?.isTroll ?: false,
             isModerator = if (newTags != null) TrustRank.isModerator(newTags, snap.developerType)
             else old?.isModerator ?: TrustRank.isModerator(null, snap.developerType),
-            status = snap.status ?: old?.status,
-            statusDescription = snap.statusDescription ?: old?.statusDescription,
-            location = snap.location ?: old?.location,
+            status = if (detailsOnly) old?.status else snap.status ?: old?.status,
+            statusDescription = if (detailsOnly) old?.statusDescription
+            else snap.statusDescription ?: old?.statusDescription,
+            location = if (detailsOnly) old?.location else snap.location ?: old?.location,
             worldId = newWorldId,
             instanceId = newInstanceId,
             isOnline = isOnline,
-            lastLogin = snap.lastLogin ?: old?.lastLogin,
-            lastActivity = snap.lastActivity ?: old?.lastActivity,
-            lastPlatform = snap.lastPlatform ?: old?.lastPlatform,
+            lastLogin = if (detailsOnly) old?.lastLogin else snap.lastLogin ?: old?.lastLogin,
+            lastActivity = if (detailsOnly) old?.lastActivity else snap.lastActivity ?: old?.lastActivity,
+            lastPlatform = if (detailsOnly) old?.lastPlatform else snap.lastPlatform ?: old?.lastPlatform,
+            lastActiveAt = newLastActiveAt,
             tagsCheckedAt = if (tagsAuthoritative) now else old?.tagsCheckedAt ?: 0L,
             profileCheckedAt = if (snap.fromProfile) now else old?.profileCheckedAt ?: 0L,
             lastSeenAt = now,
@@ -578,7 +995,10 @@ class SyncManager(
 
         // Light polls must not rewrite rows that did not change; that would
         // re-emit the whole friend list every cycle and churn the UI while scrolling.
-        if (!tagsAuthoritative && old != null && entity.sameVisibleAs(old)) return 0
+        if (!tagsAuthoritative && old != null && entity.sameVisibleAs(old) &&
+            entity.lastActiveAt == old.lastActiveAt) {
+            return PreparedSnapshot(entity = null, changes = 0)
+        }
 
         var changes = 0
         if (old != null) {
@@ -598,9 +1018,48 @@ class SyncManager(
                 if (recordEvent(snap.id, HistoryType.ROOM, old.worldId, newWorldId, now)) changes++
             }
         }
-        friendDao.upsert(entity)
-        return changes
+        return PreparedSnapshot(entity = entity, changes = changes)
     }
+
+    private suspend fun applySnapshot(snap: Snapshot, tagsAuthoritative: Boolean): Int {
+        val prepared = prepareSnapshot(
+            snap = snap,
+            tagsAuthoritative = tagsAuthoritative,
+            old = friendDao.getById(snap.id),
+        )
+        prepared.entity?.let { friendDao.upsert(it) }
+        return prepared.changes
+    }
+
+    /** Applies a complete friends page with one database read and one batched
+     *  write. The previous per-friend upsert produced 100+ Room invalidations
+     *  during the first sync, so the UI re-sorted and redrew the list dozens of
+     *  times before it finally appeared. */
+    private suspend fun applySnapshots(
+        snaps: List<Snapshot>,
+        tagsAuthoritative: Boolean,
+    ): Int {
+        // Most 5s ticks have no offline transitions; never open a transaction
+        // just to write nothing.
+        if (snaps.isEmpty()) return 0
+        return database.withTransaction {
+            val oldById = friendDao.getAll().associateBy { it.id }
+            var changes = 0
+            val writes = ArrayList<FriendEntity>(snaps.size)
+            for (snap in snaps) {
+                val prepared = prepareSnapshot(snap, tagsAuthoritative, oldById[snap.id])
+                prepared.entity?.let { writes += it }
+                changes += prepared.changes
+            }
+            if (writes.isNotEmpty()) friendDao.upsertAll(writes)
+            changes
+        }
+    }
+
+    private data class PreparedSnapshot(
+        val entity: FriendEntity?,
+        val changes: Int,
+    )
 
     /** Inserts a history event unless the same transition (either direction)
      *  for the same friend was recorded within the flap window. */
@@ -618,9 +1077,10 @@ class SyncManager(
         if (latest != null && latest.oldValue == oldValue && latest.newValue == newValue) return false
         val key = friendId + "|" + type + "|" +
             listOf(oldValue.orEmpty(), newValue.orEmpty()).sorted().joinToString("|")
-        val last = flapCooldowns[key] ?: 0L
+        // ConcurrentHashMap.put returns the previous value atomically, so two
+        // simultaneous presence/detail writes cannot both pass this guard.
+        val last = flapCooldowns.put(key, now) ?: 0L
         if (now - last < EVENT_FLAP_MS) return false
-        flapCooldowns[key] = now
         historyDao.insert(
             HistoryEventEntity(
                 friendId = friendId, type = type,
@@ -695,6 +1155,12 @@ class SyncManager(
         /** True when this snapshot came from a public-profile fetch, the only
          *  source that can also clear a cached bio. */
         val fromProfile: Boolean = false,
+        /** Set by pipeline events that only carry a user id and event type. */
+        val isOnlineOverride: Boolean? = null,
+        /** Profile refreshes may change bio/tags/avatar, but must never write
+         *  presence fields: a slow profile response could otherwise overwrite
+         *  a room change that arrived from the 5s poll in the meantime. */
+        val detailsOnly: Boolean = false,
     ) {
         companion object {
             fun fromLimited(dto: LimitedUserDto) = Snapshot(
@@ -742,15 +1208,65 @@ class SyncManager(
                 else null,
                 bio = dto.bio,
                 bioLinks = dto.bioLinks,
-                location = dto.location,
-                status = dto.status,
-                statusDescription = dto.statusDescription,
-                lastLogin = dto.lastLogin,
-                lastActivity = dto.lastActivity,
-                lastPlatform = dto.lastPlatform,
+                location = null,
+                status = null,
+                statusDescription = null,
+                lastLogin = null,
+                lastActivity = null,
+                lastPlatform = null,
                 tags = dto.tags,
                 developerType = dto.developerType,
                 pronouns = dto.pronouns,
+                detailsOnly = true,
+            )
+
+            fun fromPublicProfile(dto: PublicProfileDto, existing: FriendEntity): Snapshot {
+                val primary = dto.profilePicOverride?.takeIf { it.isNotBlank() }
+                    ?: dto.userIcon?.takeIf { it.isNotBlank() }
+                    ?: dto.currentAvatarThumbnailImageUrl?.takeIf { it.isNotBlank() }
+                    ?: dto.currentAvatarImageUrl?.takeIf { it.isNotBlank() }
+                val fallback = if (!dto.profilePicOverride.isNullOrBlank() || !dto.userIcon.isNullOrBlank()) {
+                    dto.currentAvatarThumbnailImageUrl?.takeIf { it.isNotBlank() }
+                        ?: dto.currentAvatarImageUrl?.takeIf { it.isNotBlank() }
+                } else null
+                return Snapshot(
+                    id = dto.id.ifBlank { existing.id },
+                    displayName = dto.displayName.ifBlank { existing.displayName },
+                    note = null,
+                    avatarUrl = primary,
+                    avatarFallbackUrl = fallback,
+                    bio = dto.bio,
+                    bioLinks = dto.bioLinks,
+                    location = null,
+                    status = null,
+                    statusDescription = null,
+                    lastLogin = null,
+                    lastActivity = null,
+                    lastPlatform = null,
+                    tags = dto.trustTags?.takeIf { it.isNotEmpty() } ?: dto.tags,
+                    developerType = null,
+                    pronouns = dto.pronouns,
+                    fromProfile = true,
+                    detailsOnly = true,
+                )
+            }
+
+            fun fromExisting(existing: FriendEntity) = Snapshot(
+                id = existing.id,
+                displayName = existing.displayName,
+                note = null,
+                avatarUrl = null,
+                avatarFallbackUrl = null,
+                bio = null,
+                bioLinks = null,
+                location = null,
+                status = null,
+                statusDescription = null,
+                lastLogin = null,
+                lastActivity = null,
+                lastPlatform = null,
+                tags = null,
+                developerType = null,
             )
         }
     }
